@@ -58,14 +58,33 @@ interface JwtPayload {
 // Never hardcoded as a literal string and never written to disk or .env.example.
 let ephemeralRuntimeSecret: Buffer | null = null;
 
+function isProductionEnv(): boolean {
+  return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+}
+
 function resolveSigningSecret(explicitSecret?: string): Buffer {
   const fromArg = (explicitSecret || '').trim();
   if (fromArg) {
+    if (isProductionEnv() && fromArg.length < 16) {
+      throw new Error(
+        '[Security Fatal] Production session signing secret must be at least 16 characters (32+ random characters recommended).'
+      );
+    }
     return crypto.createHash('sha256').update(fromArg, 'utf8').digest();
   }
   const fromEnv = (process.env.SESSION_SECRET || process.env.AUTH_JWT_SECRET || '').trim();
   if (fromEnv) {
+    if (isProductionEnv() && fromEnv.length < 16) {
+      throw new Error(
+        '[Security Fatal] Production SESSION_SECRET / AUTH_JWT_SECRET is too short (minimum 16 characters; 32+ random characters recommended).'
+      );
+    }
     return crypto.createHash('sha256').update(fromEnv, 'utf8').digest();
+  }
+  if (isProductionEnv()) {
+    throw new Error(
+      '[Security Fatal] Missing SESSION_SECRET (or AUTH_JWT_SECRET) in production environment. Refusing to start with an ephemeral runtime signing secret.'
+    );
   }
   if (!ephemeralRuntimeSecret) {
     ephemeralRuntimeSecret = crypto.randomBytes(32);
@@ -153,57 +172,151 @@ export function clearSessionCookies(req: express.Request, res: express.Response)
   res.setHeader('Set-Cookie', [clearSession, clearCsrf]);
 }
 
+const STRICT_HOST_HEADER_RE = /^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d{1,5})?$/i;
+
+function resolveExpectedRequestHost(req: express.Request): { host: string; invalidReason?: string } {
+  const trustProxyEnabled = Boolean((req as any).app?.get?.('trust proxy'));
+  const rawForwardedHost = trustProxyEnabled ? String(req.headers['x-forwarded-host'] || '').trim() : '';
+
+  if (rawForwardedHost) {
+    const candidates = rawForwardedHost
+      .split(',')
+      .map((part) => part.trim().toLowerCase())
+      .filter(Boolean);
+    if (candidates.length === 0) {
+      return { host: '', invalidReason: 'Empty X-Forwarded-Host header.' };
+    }
+    const uniqueCandidates = Array.from(new Set(candidates));
+    if (uniqueCandidates.length > 1) {
+      return { host: '', invalidReason: 'Ambiguous multi-value X-Forwarded-Host header rejected.' };
+    }
+    const forwardedHost = uniqueCandidates[0];
+    if (!STRICT_HOST_HEADER_RE.test(forwardedHost)) {
+      return { host: '', invalidReason: 'Malformed X-Forwarded-Host header rejected.' };
+    }
+    return { host: forwardedHost };
+  }
+
+  const rawHost = String(req.headers.host || '').trim().toLowerCase();
+  if (!rawHost || !STRICT_HOST_HEADER_RE.test(rawHost)) {
+    return { host: '', invalidReason: 'Missing or malformed Host header.' };
+  }
+  return { host: rawHost };
+}
+
 export function verifyCsrfForCookieMutation(
   req: express.Request,
   session: VerifiedSessionContext
 ): { valid: boolean; message?: string } {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return { valid: true };
+  }
+
   if (session.authMethod === 'bearer') {
     return { valid: true };
   }
 
   const originHeader = String(req.headers.origin || '').trim();
-  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-
-  if (originHeader && expectedHost) {
-    try {
-      const originHost = new URL(originHeader).host.toLowerCase();
-      if (originHost !== expectedHost) {
-        return {
-          valid: false,
-          message: '403 Forbidden: Cross-origin state-changing request rejected.'
-        };
-      }
-    } catch {
-      return {
-        valid: false,
-        message: '403 Forbidden: Invalid request Origin header.'
-      };
-    }
+  if (!originHeader) {
+    return {
+      valid: false,
+      message: '403 Forbidden: Missing Origin header for cookie-authenticated state-changing request.'
+    };
   }
 
-  const headerCsrf = String(req.headers['x-csrf-token'] || '').trim();
-  if (headerCsrf && timingSafeEqualString(headerCsrf, session.csrfToken)) {
-    return { valid: true };
+  if (originHeader.toLowerCase() === 'null') {
+    return {
+      valid: false,
+      message: '403 Forbidden: Null Origin header rejected.'
+    };
+  }
+
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    return {
+      valid: false,
+      message: '403 Forbidden: Invalid request Origin header.'
+    };
+  }
+
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+    return {
+      valid: false,
+      message: '403 Forbidden: Unsupported request Origin protocol.'
+    };
+  }
+
+  if (isRequestHttps(req) && originUrl.protocol !== 'https:') {
+    return {
+      valid: false,
+      message: '403 Forbidden: Insecure HTTP Origin rejected for HTTPS request.'
+    };
+  }
+
+  const expectedHostInfo = resolveExpectedRequestHost(req);
+  if (!expectedHostInfo.host) {
+    return {
+      valid: false,
+      message: `403 Forbidden: ${expectedHostInfo.invalidReason || 'Invalid request Host header.'}`
+    };
+  }
+
+  const originHost = originUrl.host.toLowerCase();
+  if (originHost !== expectedHostInfo.host) {
+    return {
+      valid: false,
+      message: '403 Forbidden: Cross-origin state-changing request rejected.'
+    };
   }
 
   const cookies = parseCookies(req.headers.cookie);
+  const sessionCookie = (cookies[SESSION_COOKIE_NAME] || '').trim();
   const cookieCsrf = (cookies[CSRF_COOKIE_NAME] || '').trim();
-  const xRequestedWith = String(req.headers['x-requested-with'] || '').trim();
+  const headerCsrf = String(req.headers['x-csrf-token'] || '').trim();
+  const sessionCsrf = String(session.csrfToken || '').trim();
 
-  if (
-    xRequestedWith === 'XMLHttpRequest' &&
-    (!cookieCsrf || !headerCsrf || timingSafeEqualString(cookieCsrf, headerCsrf))
-  ) {
-    return { valid: true };
+  if (!sessionCookie) {
+    return {
+      valid: false,
+      message: '403 Forbidden: Missing authenticated session cookie.'
+    };
   }
 
-  return {
-    valid: false,
-    message: '403 Forbidden: Missing or invalid CSRF verification token.'
-  };
+  if (!cookieCsrf) {
+    return {
+      valid: false,
+      message: '403 Forbidden: Missing CSRF cookie.'
+    };
+  }
+
+  if (!headerCsrf) {
+    return {
+      valid: false,
+      message: '403 Forbidden: Missing X-CSRF-Token header.'
+    };
+  }
+
+  if (!sessionCsrf) {
+    return {
+      valid: false,
+      message: '403 Forbidden: Session CSRF state unavailable.'
+    };
+  }
+
+  if (
+    !timingSafeEqualString(cookieCsrf, headerCsrf) ||
+    !timingSafeEqualString(headerCsrf, sessionCsrf)
+  ) {
+    return {
+      valid: false,
+      message: '403 Forbidden: CSRF token mismatch.'
+    };
+  }
+
+  return { valid: true };
 }
 
 export function createSessionStore(options: SessionStoreOptions = {}) {

@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 process.env.APON_SKIP_SERVER_LISTEN = '1';
 
 import { createAponBazarApp } from '../server';
+import { createSessionStore, verifyCsrfForCookieMutation } from '../src/server/sessionStore';
 import { FIXED_SUPER_ADMIN_ID } from '../src/types';
 
 interface CookieJar {
@@ -92,7 +93,7 @@ async function loginViaApi(baseUrl: string, identifier: string, password: string
 
 function cookieHeaders(
   jar: CookieJar,
-  options: { includeCsrf?: boolean; extra?: Record<string, string> } = {}
+  options: { includeCsrf?: boolean; origin?: string | null; extra?: Record<string, string> } = {}
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Cookie: jar.rawCookieHeader,
@@ -101,6 +102,9 @@ function cookieHeaders(
   if (options.includeCsrf !== false && jar.csrfToken) {
     headers['X-CSRF-Token'] = jar.csrfToken;
     headers['X-Requested-With'] = 'XMLHttpRequest';
+  }
+  if (options.origin) {
+    headers['Origin'] = options.origin;
   }
   return headers;
 }
@@ -180,6 +184,7 @@ async function runTests() {
       const mdCreateRes = await fetch(`${baseUrl}/api/admin/active-users`, {
         method: 'POST',
         headers: cookieHeaders(saLogin.cookies, {
+          origin: baseUrl,
           extra: { 'Content-Type': 'application/json' }
         }),
         body: JSON.stringify({
@@ -306,7 +311,7 @@ async function runTests() {
 
         const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
           method: 'POST',
-          headers: cookieHeaders(tempLogin.cookies)
+          headers: cookieHeaders(tempLogin.cookies, { origin: baseUrl })
         });
         assert.equal(logoutRes.status, 200);
         const setCookieJoined = (
@@ -371,6 +376,7 @@ async function runTests() {
         const custBodySpoof = await fetch(`${baseUrl}/api/super-admin/company-settings`, {
           method: 'PUT',
           headers: cookieHeaders(custLogin.cookies, {
+            origin: baseUrl,
             extra: {
               'Content-Type': 'application/json',
               'x-user-role': 'super_admin',
@@ -392,6 +398,7 @@ async function runTests() {
         const custPatchSa = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: cookieHeaders(custLogin.cookies, {
+            origin: baseUrl,
             extra: {
               'Content-Type': 'application/json',
               'x-user-id': FIXED_SUPER_ADMIN_ID,
@@ -409,6 +416,7 @@ async function runTests() {
         const mdPwSa = await fetch(`${baseUrl}/api/admin/change-password`, {
           method: 'POST',
           headers: cookieHeaders(mdLogin.cookies, {
+            origin: baseUrl,
             extra: {
               'Content-Type': 'application/json',
               'x-user-id': FIXED_SUPER_ADMIN_ID,
@@ -470,7 +478,7 @@ async function runTests() {
 
           const outRes = await fetch(`${baseUrl}/api/auth/logout`, {
             method: 'POST',
-            headers: cookieHeaders(login.cookies)
+            headers: cookieHeaders(login.cookies, { origin: baseUrl })
           });
           assert.equal(outRes.status, 200);
         }
@@ -493,6 +501,7 @@ async function runTests() {
         const pwChangeRes = await fetch(`${baseUrl}/api/auth/change-password`, {
           method: 'POST',
           headers: cookieHeaders(custSessionA.cookies, {
+            origin: baseUrl,
             extra: { 'Content-Type': 'application/json' }
           }),
           body: JSON.stringify({
@@ -542,7 +551,7 @@ async function runTests() {
           `${baseUrl}/api/admin/active-users/${encodeURIComponent(FIXED_SUPER_ADMIN_ID)}`,
           {
             method: 'DELETE',
-            headers: cookieHeaders(saLogin.cookies)
+            headers: cookieHeaders(saLogin.cookies, { origin: baseUrl })
           }
         );
         assert.equal(delSaRes.status, 403);
@@ -552,6 +561,7 @@ async function runTests() {
           {
             method: 'PATCH',
             headers: cookieHeaders(saLogin.cookies, {
+              origin: baseUrl,
               extra: { 'Content-Type': 'application/json' }
             }),
             body: JSON.stringify({ accountStatus: 'suspended', reason: 'test' })
@@ -569,6 +579,407 @@ async function runTests() {
           body: JSON.stringify({ fullName: 'CSRF Test' })
         });
         assert.equal(missingCsrfRes.status, 403);
+      });
+
+      // 13. Strict CSRF Security Matrix (all 8 required scenarios + safe methods + POST/PUT/PATCH/DELETE)
+      await test('13. Strict CSRF validation enforces cookie + header + Origin and rejects X-Requested-With bypass', async () => {
+        const csrfUserLogin = await loginViaApi(
+          baseUrl,
+          'stage2b.other@aponbazar.test',
+          custCredential
+        );
+        assert.equal(csrfUserLogin.res.status, 200);
+        const jar = csrfUserLogin.cookies;
+        const parsedHost = new URL(baseUrl).host;
+
+        // Safe methods (GET, HEAD, OPTIONS) remain unaffected without CSRF header
+        for (const safeMethod of ['GET', 'HEAD', 'OPTIONS'] as const) {
+          const safeRes = await fetch(`${baseUrl}/api/auth/session`, {
+            method: safeMethod,
+            headers: { Cookie: jar.rawCookieHeader }
+          });
+          assert.notEqual(safeRes.status, 403, `Safe method ${safeMethod} must not fail CSRF`);
+        }
+
+        // Scenario 1 & 8: Valid session + Valid CSRF cookie + matching X-CSRF-Token header = Pass
+        const validPatch = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: baseUrl,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Stage 2B Other Customer' })
+        });
+        assert.equal(validPatch.status, 200);
+
+        const validPut = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PUT',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: baseUrl,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Stage 2B Other Customer' })
+        });
+        assert.equal(validPut.status, 200);
+
+        // Scenario 2: CSRF cookie missing (even with valid X-CSRF-Token header) = Reject (403)
+        const missingCookieRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: `apon_session=${encodeURIComponent(jar.sessionToken)}`,
+            'X-CSRF-Token': jar.csrfToken,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'No CSRF Cookie' })
+        });
+        assert.equal(missingCookieRes.status, 403);
+
+        // Scenario 3: CSRF header missing (both cookies present, no X-CSRF-Token) = Reject (403)
+        const missingHeaderRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PUT',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'No CSRF Header' })
+        });
+        assert.equal(missingHeaderRes.status, 403);
+
+        // Scenario 4: Mismatched CSRF token (header != cookie) = Reject (403)
+        const mismatchHeaderRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': 'wrong-csrf-token-value',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Mismatch CSRF Header' })
+        });
+        assert.equal(mismatchHeaderRes.status, 403);
+
+        // Scenario 4b: Forged matching cookie & header that do not match server session csrfToken = Reject (403)
+        const forgedPair = 'attacker-forged-csrf-token-1234';
+        const forgedMatchRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: `apon_session=${encodeURIComponent(jar.sessionToken)}; apon_csrf=${encodeURIComponent(forgedPair)}`,
+            'X-CSRF-Token': forgedPair,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Forged Matching Pair' })
+        });
+        assert.equal(forgedMatchRes.status, 403);
+
+        // Scenario 5: X-Requested-With only (without X-CSRF-Token) = Reject (403)
+        const xrwWithBothCookies = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-Requested-With': 'XMLHttpRequest',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'XRW Bypass Attempt 1' })
+        });
+        assert.equal(xrwWithBothCookies.status, 403);
+
+        const xrwSessionOnly = await fetch(`${baseUrl}/api/auth/change-password`, {
+          method: 'POST',
+          headers: {
+            Cookie: `apon_session=${encodeURIComponent(jar.sessionToken)}`,
+            'X-Requested-With': 'XMLHttpRequest',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            identifierOrUserId: otherCustomerId,
+            currentPassword: custCredential,
+            newPassword: 'AnotherPass@2026'
+          })
+        });
+        assert.equal(xrwSessionOnly.status, 403);
+
+        // Scenario 6: Invalid Origin (cross-origin, malformed, null, HTTPS downgrade) = Reject (403)
+        const crossOriginRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: `https://evil.${parsedHost}.attacker.example`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Cross Origin Attempt' })
+        });
+        assert.equal(crossOriginRes.status, 403);
+
+        const malformedOriginRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: 'not-a-valid-origin',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Malformed Origin Attempt' })
+        });
+        assert.equal(malformedOriginRes.status, 403);
+
+        const nullOriginRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: 'null',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Null Origin Attempt' })
+        });
+        assert.equal(nullOriginRes.status, 403);
+
+        // Scenario 7: Valid session + valid CSRF but MISSING Origin across PATCH/PUT/POST/DELETE/logout = Reject (403)
+        const missingOriginPatch = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Missing Origin Patch' })
+        });
+        assert.equal(missingOriginPatch.status, 403);
+
+        const missingOriginPut = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PUT',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Missing Origin Put' })
+        });
+        assert.equal(missingOriginPut.status, 403);
+
+        const missingOriginPost = await fetch(`${baseUrl}/api/auth/change-password`, {
+          method: 'POST',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            identifierOrUserId: otherCustomerId,
+            currentPassword: custCredential,
+            newPassword: 'AnotherPass@2026'
+          })
+        });
+        assert.equal(missingOriginPost.status, 403);
+
+        const missingOriginDelete = await fetch(
+          `${baseUrl}/api/admin/active-users/${encodeURIComponent(otherCustomerId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Cookie: saLogin.cookies.rawCookieHeader,
+              'X-CSRF-Token': saLogin.cookies.csrfToken
+            }
+          }
+        );
+        assert.equal(missingOriginDelete.status, 403);
+
+        const missingOriginLogout = await fetch(`${baseUrl}/api/auth/logout`, {
+          method: 'POST',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken
+          }
+        });
+        assert.equal(missingOriginLogout.status, 403);
+
+        // Scenario 7b: Invalid CSRF with valid Origin across POST, DELETE, and active cookie logout = Reject (403)
+        const invalidCsrfPost = await fetch(`${baseUrl}/api/auth/change-password`, {
+          method: 'POST',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': 'invalid-csrf-token',
+            Origin: baseUrl,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            identifierOrUserId: otherCustomerId,
+            currentPassword: custCredential,
+            newPassword: 'AnotherPass@2026'
+          })
+        });
+        assert.equal(invalidCsrfPost.status, 403);
+
+        const invalidCsrfDelete = await fetch(
+          `${baseUrl}/api/admin/active-users/${encodeURIComponent(otherCustomerId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Cookie: saLogin.cookies.rawCookieHeader,
+              'X-CSRF-Token': 'invalid-csrf-token',
+              Origin: baseUrl
+            }
+          }
+        );
+        assert.equal(invalidCsrfDelete.status, 403);
+
+        const invalidCsrfLogout = await fetch(`${baseUrl}/api/auth/logout`, {
+          method: 'POST',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-Requested-With': 'XMLHttpRequest',
+            Origin: baseUrl
+          }
+        });
+        assert.equal(invalidCsrfLogout.status, 403);
+
+        // Scenario 8: Reverse Proxy (X-Forwarded-Host + X-Forwarded-Proto) validation & Bearer mutation compatibility
+        const trustedProxyPatch = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'X-Forwarded-Host': 'proxy.aponbazar.test',
+            'X-Forwarded-Proto': 'https',
+            Origin: 'https://proxy.aponbazar.test',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Stage 2B Other Customer' })
+        });
+        assert.equal(trustedProxyPatch.status, 200);
+
+        const multiHostProxyAttack = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'X-Forwarded-Host': 'evil.attacker.test, proxy.aponbazar.test',
+            'X-Forwarded-Proto': 'https',
+            Origin: 'https://evil.attacker.test',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Multi Host Smuggle Attempt' })
+        });
+        assert.equal(multiHostProxyAttack.status, 403);
+
+        const insecureOriginOverHttpsProxy = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'X-Forwarded-Host': 'proxy.aponbazar.test',
+            'X-Forwarded-Proto': 'https',
+            Origin: 'http://proxy.aponbazar.test',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'HTTP Downgrade Origin' })
+        });
+        assert.equal(insecureOriginOverHttpsProxy.status, 403);
+
+        const untrustedProxyCheck = verifyCsrfForCookieMutation(
+          {
+            method: 'PATCH',
+            secure: false,
+            headers: {
+              host: '127.0.0.1:3000',
+              'x-forwarded-host': 'spoofed.proxy.test',
+              origin: 'https://spoofed.proxy.test',
+              cookie: jar.rawCookieHeader,
+              'x-csrf-token': jar.csrfToken
+            },
+            app: { get: () => false }
+          } as any,
+          {
+            sessionId: 'ses_unit',
+            userId: otherCustomerId,
+            primaryRole: 'customer',
+            tokenVersion: 1,
+            csrfToken: jar.csrfToken,
+            issuedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            authMethod: 'cookie'
+          }
+        );
+        assert.equal(untrustedProxyCheck.valid, false);
+
+        // Bearer authentication remains unaffected on state-changing requests even without Origin/CSRF
+        const bearerPatch = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${jar.sessionToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Stage 2B Other Customer' })
+        });
+        assert.equal(bearerPatch.status, 200);
+
+        // Verify session remained active after rejected logouts, then succeeds with valid Origin + CSRF
+        const stillActive = await fetch(`${baseUrl}/api/auth/session`, {
+          headers: { Cookie: jar.rawCookieHeader }
+        });
+        assert.equal(stillActive.status, 200);
+
+        const validLogout = await fetch(`${baseUrl}/api/auth/logout`, {
+          method: 'POST',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: baseUrl
+          }
+        });
+        assert.equal(validLogout.status, 200);
+      });
+
+      // 14. Production session signing secret safety (fail-fast without silent ephemeral fallback)
+      await test('14. Production environment fails fast when SESSION_SECRET / AUTH_JWT_SECRET is missing or weak', async () => {
+        const prevNodeEnv = process.env.NODE_ENV;
+        const prevSessionSecret = process.env.SESSION_SECRET;
+        const prevAuthJwtSecret = process.env.AUTH_JWT_SECRET;
+        const secretTestDir = makeTempDir('apon-stage2b-secret-');
+        const secretStorePath = path.join(secretTestDir, 'auth-sessions.json');
+
+        try {
+          process.env.NODE_ENV = 'production';
+          delete process.env.SESSION_SECRET;
+          delete process.env.AUTH_JWT_SECRET;
+
+          assert.throws(
+            () => createSessionStore({ storePath: secretStorePath }),
+            /Missing SESSION_SECRET/i
+          );
+
+          process.env.SESSION_SECRET = 'short-secret';
+          assert.throws(
+            () => createSessionStore({ storePath: secretStorePath }),
+            /too short/i
+          );
+
+          process.env.SESSION_SECRET = 'apon-bazar-production-test-signing-secret-32chars-ok';
+          const prodStore = createSessionStore({ storePath: secretStorePath });
+          const issued = await prodStore.createSession({
+            userId: FIXED_SUPER_ADMIN_ID,
+            primaryRole: 'super_admin'
+          });
+          const verified = await prodStore.verifyToken(issued.token, { authMethod: 'cookie' });
+          assert.equal(verified.valid, true);
+
+          process.env.NODE_ENV = 'development';
+          delete process.env.SESSION_SECRET;
+          delete process.env.AUTH_JWT_SECRET;
+          const devStore = createSessionStore({ storePath: secretStorePath });
+          assert.ok(devStore, 'Development environment retains ephemeral fallback signing secret');
+        } finally {
+          if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+          else process.env.NODE_ENV = prevNodeEnv;
+          if (prevSessionSecret === undefined) delete process.env.SESSION_SECRET;
+          else process.env.SESSION_SECRET = prevSessionSecret;
+          if (prevAuthJwtSecret === undefined) delete process.env.AUTH_JWT_SECRET;
+          else process.env.AUTH_JWT_SECRET = prevAuthJwtSecret;
+        }
       });
 
       console.log(`\nALL STAGE 2B AUTH & SESSION SECURITY TESTS PASSED (${passed} passed).`);

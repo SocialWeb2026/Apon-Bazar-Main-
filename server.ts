@@ -1500,6 +1500,18 @@ async function refreshCachedCompanyPhone() {
           authMethod: extracted.authMethod
         });
         if (verified.valid) {
+          if (verified.context.authMethod === 'cookie') {
+            const csrfCheck = verifyCsrfForCookieMutation(req, verified.context);
+            if (!csrfCheck.valid) {
+              return res.status(403).json({
+                success: false,
+                errorCode: 403,
+                error: 'Forbidden Access',
+                reason: 'csrf_failed',
+                message: csrfCheck.message || '403 Forbidden: Invalid CSRF verification.'
+              });
+            }
+          }
           await sessionStore.revokeSession(verified.context.sessionId, 'user_logout');
         }
       }
