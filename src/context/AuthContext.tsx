@@ -48,6 +48,7 @@ import {
   normalizeRoleTier
 } from '../lib/security';
 import { findBDDivisionByIdOrName } from '../lib/adminTerritory';
+import { apiFetch } from '../lib/apiClient';
 
 export interface ActiveUserFilterParams {
   search?: string;
@@ -423,10 +424,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>(initialAuditLogs);
   const [impersonatedUserId, setImpersonatedUserId] = useState<string | null>(null);
+  const [sessionChecked, setSessionChecked] = useState<boolean>(false);
 
   const refreshCompanySettings = async (): Promise<SystemSettings | null> => {
     try {
-      const res = await fetch('/api/company-settings');
+      const res = await apiFetch('/api/company-settings');
       if (!res.ok) return null;
       const data = await res.json();
       if (data?.success && data?.settings) {
@@ -557,6 +559,83 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
+  const clearClientSessionState = React.useCallback(() => {
+    try {
+      localStorage.removeItem(STORAGE_CURRENT_USER_ID_KEY);
+      localStorage.removeItem(STORAGE_IS_LOGGED_IN_KEY);
+      localStorage.removeItem(STORAGE_ACTIVE_ROLE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    setIsLoggedIn(false);
+    setCurrentUserId('');
+    setActiveRoleState('customer');
+  }, []);
+
+  // Verify server session cookie on mount and listen for 401 session expiration
+  React.useEffect(() => {
+    let cancelled = false;
+    const verifyServerSession = async () => {
+      try {
+        const res = await apiFetch('/api/auth/session', { cache: 'no-store' });
+        const data = await res.json().catch(() => null);
+        if (cancelled) return;
+
+        if (res.ok && data?.authenticated && data?.user) {
+          const verifiedUser = data.user as UserProfile;
+          mergeServerUserIntoList(verifiedUser);
+          setCurrentUserId(verifiedUser.id);
+          setIsLoggedIn(true);
+          const storedRole = (() => {
+            try {
+              return localStorage.getItem(STORAGE_ACTIVE_ROLE_KEY) as UserRole | null;
+            } catch {
+              return null;
+            }
+          })();
+          const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+          const nextRole = resolveSessionActiveRole({
+            user: verifiedUser,
+            isLoggedIn: true,
+            storedActiveRole: storedRole,
+            pathname
+          });
+          setActiveRoleState(nextRole);
+          try {
+            localStorage.setItem(STORAGE_CURRENT_USER_ID_KEY, verifiedUser.id);
+            localStorage.setItem(STORAGE_IS_LOGGED_IN_KEY, 'true');
+            localStorage.setItem(STORAGE_ACTIVE_ROLE_KEY, nextRole);
+          } catch {
+            // ignore storage errors
+          }
+        } else if (res.status === 401 || res.status === 403 || (data && data.authenticated === false)) {
+          clearClientSessionState();
+        }
+      } catch {
+        // Keep existing state only if server is temporarily unreachable
+      } finally {
+        if (!cancelled) {
+          setSessionChecked(true);
+        }
+      }
+    };
+
+    void verifyServerSession();
+
+    const handleUnauthorizedEvent = () => {
+      clearClientSessionState();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('apon:session-unauthorized', handleUnauthorizedEvent);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('apon:session-unauthorized', handleUnauthorizedEvent);
+      }
+    };
+  }, [mergeServerUserIntoList, clearClientSessionState]);
+
   const refreshCurrentUserProfile = React.useCallback(async (userIdOverride?: string): Promise<UserProfile | null> => {
     const targetId = (userIdOverride || currentUserIdRef.current || '').trim();
     if (!targetId || targetId === 'guest') return null;
@@ -565,14 +644,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const reqPromise = (async () => {
       try {
-        const targetLocal = usersRef.current.find((u) => u.id === targetId);
-        const roleHeader = targetLocal?.primaryRole || activeRoleRef.current || '';
-        const res = await fetch(`/api/profile/${encodeURIComponent(targetId)}`, {
-          headers: {
-            'x-user-id': targetId,
-            'x-user-role': roleHeader
-          }
-        });
+        const res = await apiFetch(`/api/profile/${encodeURIComponent(targetId)}`);
         if (!res.ok) return null;
         const data = await res.json();
         if (data?.success && data?.user) {
@@ -617,12 +689,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const reqPromise = (async () => {
       try {
-        const res = await fetch('/api/admin/active-users', {
-          headers: {
-            'x-user-id': cu.id,
-            'x-user-role': normalizeUserRole(cu.primaryRole || activeRoleRef.current || 'super_admin')
-          }
-        });
+        const res = await apiFetch('/api/admin/active-users');
         if (!res.ok) return null;
         const payload = await res.json();
         if (payload?.success && Array.isArray(payload.data)) {
@@ -665,13 +732,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [confirmedDemoIdSet]);
 
   React.useEffect(() => {
-    if (isLoggedIn && currentUserId && currentUserId !== 'guest') {
+    if (sessionChecked && isLoggedIn && currentUserId && currentUserId !== 'guest') {
       void refreshCurrentUserProfile(currentUserId);
       if (canAccessActiveUserList(currentUserRef.current)) {
         void refreshAllUsersForSuperAdmin();
       }
     }
-  }, [isLoggedIn, currentUserId, refreshCurrentUserProfile, refreshAllUsersForSuperAdmin]);
+  }, [sessionChecked, isLoggedIn, currentUserId, refreshCurrentUserProfile, refreshAllUsersForSuperAdmin]);
 
   const allowedRoles = React.useMemo(() => {
     return getAllowedDashboardRoles(currentUser);
@@ -738,27 +805,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const loginWithEmailPassword = async (identifier: string, pass?: string): Promise<boolean> => {
     if (!identifier || !identifier.trim()) return false;
     const cleanId = identifier.trim();
-    const cleanIdLower = cleanId.toLowerCase();
-    const normPhone = normalizeBDMobileNumber(cleanId);
 
-    // 0. Server-authoritative authentication for Company Accounts, Riders, Dealers & Customers
+    // Server-authoritative authentication & session cookie issuance
     try {
-      const authRes = await fetch('/api/auth/login', {
+      const authRes = await apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: cleanId, password: pass || '' })
       });
-      if (authRes.status !== 404) {
-        const authData = await authRes.json();
-        if (authData?.matchedAccountRecord) {
-          if (!authData.authenticated || !authData.account) {
-            addAuditLog(
-              'LOGIN_FAILED',
-              'Auth',
-              `Server rejected login for '${cleanId}': ${authData?.message || 'Unauthorized'}`
-            );
-            return false;
-          }
+      const authData = await authRes.json().catch(() => null);
+      if (!authRes.ok || !authData?.authenticated || !authData?.account) {
+        addAuditLog(
+          'LOGIN_FAILED',
+          'Auth',
+          `Server rejected login for '${cleanId}': ${authData?.message || `HTTP ${authRes.status}`}`
+        );
+        return false;
+      }
+      if (authData.authenticated && authData.account) {
           const srvAcc = authData.account;
           const srvSummary = authData.summary;
           const mustChange = Boolean(authData.mustChangePassword ?? srvAcc.mustChangePassword);
@@ -988,6 +1052,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
           setCurrentUserId(matchedServerUser.id);
           setIsLoggedIn(true);
+          setSessionChecked(true);
           const targetRole = resolveUserHighestRole(
             matchedServerUser.roles,
             matchedServerUser.primaryRole,
@@ -1012,113 +1077,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             `Server-verified login for '${matchedServerUser.fullName}' (${resolvedPermanentId}) [mustChangePassword=${mustChange}]`
           );
           return true;
-        }
       }
+      return false;
     } catch {
-      // Fall back cleanly to local verification when server API is unreachable
-    }
-
-    // 1. Find all candidate accounts matching the identifier
-    const potentialMatches = users.filter((u) => {
-      // 1. Chosen User ID match (Primary Login ID)
-      if (u.username && u.username.trim().toLowerCase() === cleanIdLower) return true;
-
-      // 2. Unique Member ID / Customer ID / Role ID match
-      if (u.permanentMemberId && u.permanentMemberId.toLowerCase() === cleanIdLower) return true;
-      if (u.customerId && u.customerId.toLowerCase() === cleanIdLower) return true;
-      if (u.binaryCompanyId && u.binaryCompanyId.toLowerCase() === cleanIdLower) return true;
-      if (u.id && u.id.toLowerCase() === cleanIdLower) return true;
-
-      // 3. Mobile Number match
-      if (u.mobileNumber) {
-        const uNorm = normalizeBDMobileNumber(u.mobileNumber);
-        if (normPhone && normPhone.length >= 10 && uNorm === normPhone) return true;
-        if (u.mobileNumber.replaceAll(/\s/g, '').toLowerCase() === cleanIdLower) return true;
-      }
-
-      // 4. Email match
-      if (u.email && u.email.toLowerCase() === cleanIdLower) return true;
-
-      // 5. Full name match
-      if (u.fullName && u.fullName.toLowerCase() === cleanIdLower) return true;
-
-      return false;
-    });
-
-    if (potentialMatches.length === 0) {
-      addAuditLog('LOGIN_FAILED', 'Auth', `No matching account found for identifier: ${identifier}`);
       return false;
     }
-
-    // 2. Find account whose password verifies
-    let matchedUser: UserProfile | undefined;
-
-    if (pass && pass.trim()) {
-      for (const candidate of potentialMatches) {
-        const isPasswordCorrect = await verifyPassword(pass, candidate.password);
-        if (isPasswordCorrect) {
-          matchedUser = candidate;
-          break;
-        }
-      }
-    } else {
-      const candidate = potentialMatches[0];
-      if (!candidate.password && !candidate.mustChangePassword) {
-        matchedUser = candidate;
-      }
-    }
-
-    if (!matchedUser) {
-      addAuditLog('LOGIN_FAILED', 'Auth', `Failed password verification for account: ${identifier}`);
-      return false;
-    }
-
-    if (matchedUser.accountStatus && matchedUser.accountStatus !== 'active') {
-      addAuditLog('LOGIN_FAILED_INACTIVE', 'Auth', `Blocked deactivated account login: ${identifier}`);
-      return false;
-    }
-
-    // 3. Establish user session and role dashboard access
-    setCurrentUserId(matchedUser.id);
-    setIsLoggedIn(true);
-
-    const targetRole = resolveUserHighestRole(matchedUser.roles, matchedUser.primaryRole, matchedUser.id);
-    setActiveRoleState(targetRole);
-
-    try {
-      localStorage.setItem(STORAGE_CURRENT_USER_ID_KEY, matchedUser.id);
-      localStorage.setItem(STORAGE_IS_LOGGED_IN_KEY, 'true');
-      localStorage.setItem(STORAGE_ACTIVE_ROLE_KEY, targetRole);
-    } catch (e) {
-      console.error('Failed to persist auth session to localStorage', e);
-    }
-
-    // Re-hydrate persisted server DB profile edits immediately on login
-    await refreshCurrentUserProfile(matchedUser.id);
-
-    if (!matchedUser.mustChangePassword && typeof window !== 'undefined') {
-      const targetPath = getDashboardPathForRole(targetRole);
-      window.history.pushState({}, '', targetPath);
-      window.dispatchEvent(new Event('popstate'));
-    }
-
-    addAuditLog(
-      'LOGIN_CREDENTIALS',
-      'Auth',
-      `Logged in as '${matchedUser.fullName}' (ID: ${matchedUser.permanentMemberId || matchedUser.id}) into ${targetRole} dashboard`
-    );
-    return true;
   };
 
   const loginWithGoogle = async (): Promise<boolean> => {
-    setIsLoggedIn(true);
-    setActiveRoleState('customer');
-    if (typeof window !== 'undefined') {
-      window.history.pushState({}, '', '/');
-      window.dispatchEvent(new Event('popstate'));
-    }
-    addAuditLog('LOGIN_GOOGLE', 'Auth', `Logged in via Google OAuth`);
-    return true;
+    addAuditLog('LOGIN_GOOGLE_UNAVAILABLE', 'Auth', 'Google OAuth sign-in is disabled without verified provider token');
+    return false;
   };
 
   const loginWithPhoneOtp = async (phone: string, otp: string): Promise<boolean> => {
@@ -1132,90 +1100,62 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return false;
     }
 
-    // 1. Verify against durable server stores first so updated mobile numbers & fresh profiles resolve reliably
+    // Server-verified Mobile OTP authentication & session issuance (no local fallback)
     try {
-      const otpRes = await fetch('/api/auth/phone-otp-login', {
+      const otpRes = await apiFetch('/api/auth/phone-otp-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: normPhone, otp: cleanOtp })
       });
-      if (otpRes.status === 401 || otpRes.status === 403) {
+      const otpData = await otpRes.json().catch(() => null);
+      if (!otpRes.ok || !otpData?.authenticated || !otpData?.account) {
+        addAuditLog('LOGIN_PHONE_OTP_FAILED', 'Auth', `Server rejected OTP login for ${normPhone}`);
         return false;
       }
-      if (otpRes.ok) {
-        const otpData = await otpRes.json();
-        if (otpData?.authenticated && otpData?.account) {
-          const srvAcc = otpData.account as UserProfile;
-          const normPrimary = normalizeUserRole(srvAcc.primaryRole || srvAcc.roles?.[0]);
-          const normRoles = normalizeRoleList(srvAcc.roles, normPrimary);
-          const nowIso = new Date().toISOString();
-          const confirmedUser: UserProfile = {
-            ...srvAcc,
-            primaryRole: normPrimary,
-            roles: normRoles,
-            finalRole: normalizeUserRole(srvAcc.finalRole || normPrimary),
-            lastLogin: nowIso,
-            updatedAt: srvAcc.updatedAt || nowIso
-          };
-          mergeServerUserIntoList(confirmedUser);
-          setCurrentUserId(confirmedUser.id);
-          setIsLoggedIn(true);
-          const targetRole = resolveUserHighestRole(
-            confirmedUser.roles,
-            confirmedUser.primaryRole,
-            confirmedUser.id
-          );
-          setActiveRoleState(targetRole);
-          try {
-            localStorage.setItem(STORAGE_CURRENT_USER_ID_KEY, confirmedUser.id);
-            localStorage.setItem(STORAGE_IS_LOGGED_IN_KEY, 'true');
-            localStorage.setItem(STORAGE_ACTIVE_ROLE_KEY, targetRole);
-          } catch (e) {
-            console.error('Failed to persist OTP auth session', e);
-          }
-          if (typeof window !== 'undefined') {
-            const targetPath = getDashboardPathForRole(targetRole);
-            window.history.pushState({}, '', targetPath);
-            window.dispatchEvent(new Event('popstate'));
-          }
-          addAuditLog(
-            'LOGIN_PHONE_OTP',
-            'Auth',
-            `Server-verified Mobile OTP login (${normPhone}) as ${confirmedUser.fullName}`
-          );
-          return true;
-        }
-      }
-    } catch {
-      // Fall back to local state lookup if API offline
-    }
 
-    // 2. Local fallback for ad-hoc client-registered accounts
-    const match = users.find((u) => normalizeBDMobileNumber(u.mobileNumber) === normPhone);
-    if (match) {
-      if (match.accountStatus && match.accountStatus !== 'active') {
-        return false;
-      }
-      setCurrentUserId(match.id);
+      const srvAcc = otpData.account as UserProfile;
+      const normPrimary = normalizeUserRole(srvAcc.primaryRole || srvAcc.roles?.[0]);
+      const normRoles = normalizeRoleList(srvAcc.roles, normPrimary);
+      const nowIso = new Date().toISOString();
+      const confirmedUser: UserProfile = {
+        ...srvAcc,
+        primaryRole: normPrimary,
+        roles: normRoles,
+        finalRole: normalizeUserRole(srvAcc.finalRole || normPrimary),
+        lastLogin: nowIso,
+        updatedAt: srvAcc.updatedAt || nowIso
+      };
+      mergeServerUserIntoList(confirmedUser);
+      setCurrentUserId(confirmedUser.id);
       setIsLoggedIn(true);
-      const targetRole = resolveUserHighestRole(match.roles, match.primaryRole, match.id);
+      setSessionChecked(true);
+      const targetRole = resolveUserHighestRole(
+        confirmedUser.roles,
+        confirmedUser.primaryRole,
+        confirmedUser.id
+      );
       setActiveRoleState(targetRole);
       try {
-        localStorage.setItem(STORAGE_CURRENT_USER_ID_KEY, match.id);
+        localStorage.setItem(STORAGE_CURRENT_USER_ID_KEY, confirmedUser.id);
         localStorage.setItem(STORAGE_IS_LOGGED_IN_KEY, 'true');
         localStorage.setItem(STORAGE_ACTIVE_ROLE_KEY, targetRole);
-      } catch (e) {}
-      await refreshCurrentUserProfile(match.id);
+      } catch (e) {
+        console.error('Failed to persist OTP auth session', e);
+      }
       if (typeof window !== 'undefined') {
         const targetPath = getDashboardPathForRole(targetRole);
         window.history.pushState({}, '', targetPath);
         window.dispatchEvent(new Event('popstate'));
       }
-      addAuditLog('LOGIN_PHONE_OTP', 'Auth', `Logged in via Mobile OTP (${phone}) as ${match.fullName}`);
+      addAuditLog(
+        'LOGIN_PHONE_OTP',
+        'Auth',
+        `Server-verified Mobile OTP login (${normPhone}) as ${confirmedUser.fullName}`
+      );
       return true;
+    } catch {
+      return false;
     }
-
-    return false;
   };
 
   const maskPhoneNumber = (phone?: string): string => {
@@ -1353,6 +1293,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let errorMessage = '';
 
     try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
       if (isSupabaseConfigured() && supabase && supabase.auth) {
         const { error } = await supabase.auth.signOut();
         if (error) {
@@ -1701,15 +1642,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           userData.preserveCurrentSession && canAccessActiveUserList(currentUserRef.current)
         );
         const endpoint = useAdminCreate ? '/api/admin/active-users' : '/api/auth/register';
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (useAdminCreate && currentUserRef.current) {
-          headers['x-user-id'] = currentUserRef.current.id;
-          headers['x-user-role'] = normalizeUserRole(currentUserRef.current.primaryRole);
-          headers['x-user-name'] = encodeURIComponent(currentUserRef.current.fullName || 'Super Admin');
-        }
-        const resp = await fetch(endpoint, {
+        const resp = await apiFetch(endpoint, {
           method: 'POST',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             fullName: trimmedName,
             mobileNumber: normalizedMobile,
@@ -1813,13 +1748,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, message: 'প্রোফাইল আপডেট করার জন্য অনুগ্রহ করে লগইন করুন।' };
     }
     try {
-      const res = await fetch('/api/profile', {
+      const res = await apiFetch('/api/profile', {
         method: 'PATCH',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': currentUser.primaryRole || activeRole || '',
-          'x-user-name': encodeURIComponent(currentUser.fullName || '')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           ...data,
@@ -1893,13 +1825,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? getZoneByUpazila(mergedAddr.upazila, mergedAddr.district, mergedAddr.division)
           : null;
 
-      const res = await fetch('/api/profile', {
+      const res = await apiFetch('/api/profile', {
         method: 'PATCH',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': currentUser.primaryRole || activeRole || '',
-          'x-user-name': encodeURIComponent(currentUser.fullName || '')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           targetUserId: currentUser.id,
@@ -1975,13 +1904,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     newSettings: Partial<SystemSettings>
   ): Promise<{ success: boolean; message: string; settings?: SystemSettings }> => {
     try {
-      const res = await fetch('/api/super-admin/company-settings', {
+      const res = await apiFetch('/api/super-admin/company-settings', {
         method: 'PUT',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-role': currentUser?.primaryRole || activeRole || '',
-          'x-user-id': currentUser?.id || '',
-          'x-user-name': encodeURIComponent(currentUser?.fullName || '')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify(newSettings)
       });
@@ -2008,21 +1934,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         settings: persisted
       };
     } catch (err: any) {
-      // Local fallback only if network error occurs
-      const updated = {
-        ...systemSettings,
-        ...newSettings,
-        updatedAt: new Date().toISOString()
-      };
-      setSystemSettings(updated);
-      try {
-        localStorage.setItem('tomshopbd_system_settings', JSON.stringify(updated));
-      } catch (e) {}
-      addAuditLog('UPDATE_SYSTEM_SETTINGS', 'SystemSettings', `Updated global platform settings (local cache)`);
       return {
-        success: true,
-        message: err?.message || 'Settings updated locally.',
-        settings: updated
+        success: false,
+        message: err?.message || 'নেটওয়ার্ক ত্রুটির কারণে কোম্পানি সেটিংস সংরক্ষণ করা যায়নি।'
       };
     }
   };
@@ -2135,13 +2049,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       : undefined;
 
     try {
-      const res = await fetch(`/api/admin/active-users/${encodeURIComponent(userId)}`, {
+      const res = await apiFetch(`/api/admin/active-users/${encodeURIComponent(userId)}`, {
         method: 'PUT',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': currentUser.primaryRole || activeRole || 'super_admin',
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           ...safeData,
@@ -2210,13 +2121,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const cleanPass = newPass.trim();
 
     try {
-      const res = await fetch(`/api/admin/active-users/${encodeURIComponent(target.id)}/reset-password`, {
+      const res = await apiFetch(`/api/admin/active-users/${encodeURIComponent(target.id)}/reset-password`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'super_admin'),
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           newPassword: cleanPass,
@@ -2356,13 +2264,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const prevStatus = target.accountStatus;
 
     try {
-      const res = await fetch(`/api/admin/active-users/${encodeURIComponent(userId)}/status`, {
+      const res = await apiFetch(`/api/admin/active-users/${encodeURIComponent(userId)}/status`, {
         method: 'PATCH',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'super_admin'),
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ accountStatus: newStatus, reason })
       });
@@ -2425,13 +2330,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const res = await fetch(`/api/admin/active-users/${encodeURIComponent(userId)}`, {
-        method: 'DELETE',
-        headers: {
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'super_admin'),
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
-        }
+      const res = await apiFetch(`/api/admin/active-users/${encodeURIComponent(userId)}`, {
+        method: 'DELETE'
       });
       const payload = await res.json().catch(() => null);
       if (!res.ok || !payload?.success) {
@@ -2502,13 +2402,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const res = await fetch('/api/admin/active-users', {
+      const res = await apiFetch('/api/admin/active-users', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'super_admin'),
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           ...userData,
@@ -2559,13 +2456,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
     try {
-      const res = await fetch('/api/admin/cleanup-fake-users', {
+      const res = await apiFetch('/api/admin/cleanup-fake-users', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'super_admin'),
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ dryRun })
       });
@@ -2650,13 +2544,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const res = await fetch('/api/admin/change-password', {
+      const res = await apiFetch('/api/admin/change-password', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id || FIXED_SUPER_ADMIN_ID,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'super_admin'),
-          'x-user-name': encodeURIComponent(currentUser.fullName || 'Super Admin')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           currentPassword: currentPass.trim(),
@@ -2747,12 +2638,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       currentUser.permanentMemberId;
 
     try {
-      const res = await fetch('/api/auth/change-password', {
+      const res = await apiFetch('/api/auth/change-password', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'customer')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           identifierOrUserId,

@@ -8,10 +8,19 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
-import { defaultBinaryTreeStore } from './src/server/binaryTreeStore';
-import { defaultCompanyAccountsAuthStore, type SanitizedCompanyAccount } from './src/server/companyAccountsAuthStore';
-import { defaultCustomerLedgerStore, evaluateEarnedRank, type PersistedCustomerAuthRecord } from './src/server/customerLedgerStore';
-import { defaultCompanySettingsStore } from './src/server/companySettingsStore';
+import { createBinaryTreeStore, defaultBinaryTreeStore } from './src/server/binaryTreeStore';
+import {
+  createCompanyAccountsAuthStore,
+  defaultCompanyAccountsAuthStore,
+  type SanitizedCompanyAccount
+} from './src/server/companyAccountsAuthStore';
+import {
+  createCustomerLedgerStore,
+  defaultCustomerLedgerStore,
+  evaluateEarnedRank,
+  type PersistedCustomerAuthRecord
+} from './src/server/customerLedgerStore';
+import { createCompanySettingsStore, defaultCompanySettingsStore } from './src/server/companySettingsStore';
 import {
   createGeneralUsersProfileStore,
   CONFIRMED_DEMO_USER_IDS,
@@ -19,8 +28,20 @@ import {
   normalizeBdMobileServer
 } from './src/server/generalUsersProfileStore';
 import { createStaffAccountsAuthStore, CONFIRMED_DEMO_STAFF_IDS } from './src/server/staffAccountsAuthStore';
-import { defaultDepartmentGovernanceStore } from './src/server/departmentGovernanceStore';
-import { defaultRoleApplicationsStore } from './src/server/roleApplicationsStore';
+import {
+  createDepartmentGovernanceStore,
+  defaultDepartmentGovernanceStore
+} from './src/server/departmentGovernanceStore';
+import { createRoleApplicationsStore, defaultRoleApplicationsStore } from './src/server/roleApplicationsStore';
+import {
+  createSessionStore,
+  extractSessionToken,
+  setSessionCookies,
+  clearSessionCookies,
+  verifyCsrfForCookieMutation,
+  type SessionStore,
+  type VerifiedSessionContext
+} from './src/server/sessionStore';
 import { SEVEN_DEPARTMENTS, getDefaultDepartmentForRole } from './src/lib/departments';
 import {
   BD_DISTRICTS_TABLE,
@@ -80,148 +101,15 @@ function getGeminiClient(): GoogleGenAI | null {
 
 const FIXED_SUPER_ADMIN_ID = FIXED_ROOT_SUPER_ADMIN_ID;
 
-const serverGeneralUsersProfileStore = createGeneralUsersProfileStore(undefined, {
-  hasEmailOrUsernameConflict: async ({ username, email, excludeIds }) => {
-    const excludeSet = new Set(excludeIds.map((x) => x.trim()).filter(Boolean));
-    for (const ex of excludeIds.length ? excludeIds : ['']) {
-      const comp = defaultCompanyAccountsAuthStore.hasCredentialConflict({
-        username,
-        email,
-        excludeId: ex
-      });
-      if (comp) {
-        // Ensure excluded IDs match didn't trigger false positive across multiple aliases
-        const existingComp = await defaultCompanyAccountsAuthStore.findAccountSanitized(ex);
-        if (!existingComp) {
-          return { conflictField: comp };
-        }
-      }
-      const cust = defaultCustomerLedgerStore.hasCredentialConflict({
-        username,
-        email,
-        excludeId: ex
-      });
-      if (cust) {
-        const existingCust = await defaultCustomerLedgerStore.findAccountByUserIdOrCustomerId(ex);
-        if (!existingCust) {
-          return { conflictField: cust };
-        }
-      }
-    }
+let cachedCompanyPhone = '';
 
-    // Check against staff store directly respecting full excludeSet
-    const allStaff = await serverStaffAccountsAuthStore.listAllStaffSanitized();
-    if (email) {
-      const eLower = email.trim().toLowerCase();
-      const conflict = allStaff.find(
-        (s) =>
-          !excludeSet.has(s.id) &&
-          !excludeSet.has(s.permanentMemberId) &&
-          s.email.trim().toLowerCase() === eLower
-      );
-      if (conflict) {
-        return {
-          conflictField: 'email',
-          message: `ইমেইল '${eLower}' ইতিমধ্যেই স্টাফ/ডিলার/রাইডার অ্যাকাউন্টে ব্যবহৃত হচ্ছে।`
-        };
-      }
-    }
-    if (username) {
-      const uLower = username.trim().toLowerCase();
-      const conflict = allStaff.find(
-        (s) =>
-          !excludeSet.has(s.id) &&
-          !excludeSet.has(s.permanentMemberId) &&
-          s.username.trim().toLowerCase() === uLower
-      );
-      if (conflict) {
-        return {
-          conflictField: 'username',
-          message: `লগইন আইডি '${username}' ইতিমধ্যেই ব্যবহৃত হচ্ছে।`
-        };
-      }
-    }
-
-    const allComp = await defaultCompanyAccountsAuthStore.listAccountsSanitized();
-    if (email) {
-      const eLower = email.trim().toLowerCase();
-      const conflict = allComp.find(
-        (c) =>
-          !excludeSet.has(c.userId) &&
-          !excludeSet.has(c.companyId) &&
-          c.email.trim().toLowerCase() === eLower
-      );
-      if (conflict) {
-        return {
-          conflictField: 'email',
-          message: `ইমেইল '${eLower}' ইতিমধ্যেই কোম্পানি অ্যাকাউন্ট '${conflict.companyId}'-এ ব্যবহৃত হচ্ছে।`
-        };
-      }
-    }
-
-    const allCust = await defaultCustomerLedgerStore.listCustomersSanitized();
-    if (email) {
-      const eLower = email.trim().toLowerCase();
-      const conflict = allCust.find(
-        (c) =>
-          !excludeSet.has(c.userId) &&
-          !excludeSet.has(c.customerId) &&
-          c.email &&
-          c.email.trim().toLowerCase() === eLower
-      );
-      if (conflict) {
-        return {
-          conflictField: 'email',
-          message: `ইমেইল '${eLower}' ইতিমধ্যেই কাস্টমার অ্যাকাউন্ট '${conflict.customerId}'-এ ব্যবহৃত হচ্ছে।`
-        };
-      }
-    }
-
-    return null;
-  }
-});
-
-const serverStaffAccountsAuthStore = createStaffAccountsAuthStore(undefined, {
-  hasLoginIdOrEmail: async ({ username, email, excludeId }) => {
-    const compConflict = defaultCompanyAccountsAuthStore.hasCredentialConflict({
-      username,
-      email,
-      excludeId
-    });
-    if (compConflict) {
-      return {
-        conflictField: compConflict,
-        conflictValue: compConflict === 'username' ? username : email
-      };
-    }
-
-    const custConflict = defaultCustomerLedgerStore.hasCredentialConflict({
-      username,
-      email,
-      excludeId
-    });
-    if (custConflict) {
-      return {
-        conflictField: custConflict,
-        conflictValue: custConflict === 'username' ? username : email
-      };
-    }
-
-    const genConflict = await serverGeneralUsersProfileStore.hasCredentialConflict({
-      username,
-      email,
-      excludeId
-    });
-    if (genConflict) {
-      return {
-        conflictField: genConflict,
-        conflictValue: genConflict === 'username' ? username : email
-      };
-    }
-
-    return {};
-  }
-});
+export interface AponBazarServerOptions {
+  dataDir?: string;
+  sessionSecret?: string;
+  sessionTtlSeconds?: number;
+  skipViteMiddleware?: boolean;
+  disableStaticDist?: boolean;
+}
 
 function companyAccountToUserProfile(acc: SanitizedCompanyAccount): UserProfile {
   const normPrimary = acc.companyId === 'AB-1000000001' ? 'super_admin' : normalizeUserRole(acc.primaryRole);
@@ -436,6 +324,183 @@ async function applyGovernanceContextToProfile(
   };
 }
 
+export async function createAponBazarApp(options: AponBazarServerOptions = {}) {
+  const customDir = options.dataDir ? path.resolve(options.dataDir) : null;
+
+  const activeBinaryTreeStore = customDir
+    ? createBinaryTreeStore(path.join(customDir, 'binary-tree-store.json'))
+    : defaultBinaryTreeStore;
+  const activeCompanyAccountsAuthStore = customDir
+    ? createCompanyAccountsAuthStore(path.join(customDir, 'company-accounts-auth.json'))
+    : defaultCompanyAccountsAuthStore;
+  const activeCustomerLedgerStore = customDir
+    ? createCustomerLedgerStore(path.join(customDir, 'customer-ledger-store.json'))
+    : defaultCustomerLedgerStore;
+  const activeCompanySettingsStore = customDir
+    ? createCompanySettingsStore(path.join(customDir, 'company-settings.json'))
+    : defaultCompanySettingsStore;
+  const activeDepartmentGovernanceStore = customDir
+    ? createDepartmentGovernanceStore(path.join(customDir, 'department-governance.json'))
+    : defaultDepartmentGovernanceStore;
+  const activeRoleApplicationsStore = customDir
+    ? createRoleApplicationsStore(path.join(customDir, 'role-applications.json'))
+    : defaultRoleApplicationsStore;
+  const sessionStore: SessionStore = createSessionStore({
+    storePath: customDir
+      ? path.join(customDir, 'auth-sessions.json')
+      : path.join(process.cwd(), '.data', 'auth-sessions.json'),
+    signingSecret: options.sessionSecret,
+    defaultTtlSeconds: options.sessionTtlSeconds
+  });
+
+  let serverStaffAccountsAuthStore!: ReturnType<typeof createStaffAccountsAuthStore>;
+  const serverGeneralUsersProfileStore = createGeneralUsersProfileStore(
+    customDir ? path.join(customDir, 'general-users-store.json') : undefined,
+    {
+      hasEmailOrUsernameConflict: async ({ username, email, excludeIds }) => {
+        const excludeSet = new Set(excludeIds.map((x) => x.trim()).filter(Boolean));
+        for (const ex of excludeIds.length ? excludeIds : ['']) {
+          const comp = activeCompanyAccountsAuthStore.hasCredentialConflict({
+            username,
+            email,
+            excludeId: ex
+          });
+          if (comp) {
+            const existingComp = await activeCompanyAccountsAuthStore.findAccountSanitized(ex);
+            if (!existingComp) {
+              return { conflictField: comp };
+            }
+          }
+          const cust = activeCustomerLedgerStore.hasCredentialConflict({
+            username,
+            email,
+            excludeId: ex
+          });
+          if (cust) {
+            const existingCust = await activeCustomerLedgerStore.findAccountByUserIdOrCustomerId(ex);
+            if (!existingCust) {
+              return { conflictField: cust };
+            }
+          }
+        }
+
+        const allStaff = await serverStaffAccountsAuthStore.listAllStaffSanitized();
+        if (email) {
+          const eLower = email.trim().toLowerCase();
+          const conflict = allStaff.find(
+            (s) =>
+              !excludeSet.has(s.id) &&
+              !excludeSet.has(s.permanentMemberId) &&
+              s.email.trim().toLowerCase() === eLower
+          );
+          if (conflict) {
+            return {
+              conflictField: 'email',
+              message: `ইমেইল '${eLower}' ইতিমধ্যেই স্টাফ/ডিলার/রাইডার অ্যাকাউন্টে ব্যবহৃত হচ্ছে।`
+            };
+          }
+        }
+        if (username) {
+          const uLower = username.trim().toLowerCase();
+          const conflict = allStaff.find(
+            (s) =>
+              !excludeSet.has(s.id) &&
+              !excludeSet.has(s.permanentMemberId) &&
+              s.username.trim().toLowerCase() === uLower
+          );
+          if (conflict) {
+            return {
+              conflictField: 'username',
+              message: `লগইন আইডি '${username}' ইতিমধ্যেই ব্যবহৃত হচ্ছে।`
+            };
+          }
+        }
+
+        const allComp = await activeCompanyAccountsAuthStore.listAccountsSanitized();
+        if (email) {
+          const eLower = email.trim().toLowerCase();
+          const conflict = allComp.find(
+            (c) =>
+              !excludeSet.has(c.userId) &&
+              !excludeSet.has(c.companyId) &&
+              c.email.trim().toLowerCase() === eLower
+          );
+          if (conflict) {
+            return {
+              conflictField: 'email',
+              message: `ইমেইল '${eLower}' ইতিমধ্যেই কোম্পানি অ্যাকাউন্ট '${conflict.companyId}'-এ ব্যবহৃত হচ্ছে।`
+            };
+          }
+        }
+
+        const allCust = await activeCustomerLedgerStore.listCustomersSanitized();
+        if (email) {
+          const eLower = email.trim().toLowerCase();
+          const conflict = allCust.find(
+            (c) =>
+              !excludeSet.has(c.userId) &&
+              !excludeSet.has(c.customerId) &&
+              c.email &&
+              c.email.trim().toLowerCase() === eLower
+          );
+          if (conflict) {
+            return {
+              conflictField: 'email',
+              message: `ইমেইল '${eLower}' ইতিমধ্যেই কাস্টমার অ্যাকাউন্ট '${conflict.customerId}'-এ ব্যবহৃত হচ্ছে।`
+            };
+          }
+        }
+
+        return null;
+      }
+    }
+  );
+
+  serverStaffAccountsAuthStore = createStaffAccountsAuthStore(
+    customDir ? path.join(customDir, 'staff-accounts-auth.json') : undefined,
+    {
+      hasLoginIdOrEmail: async ({ username, email, excludeId }) => {
+        const compConflict = activeCompanyAccountsAuthStore.hasCredentialConflict({
+          username,
+          email,
+          excludeId
+        });
+        if (compConflict) {
+          return {
+            conflictField: compConflict,
+            conflictValue: compConflict === 'username' ? username : email
+          };
+        }
+
+        const custConflict = activeCustomerLedgerStore.hasCredentialConflict({
+          username,
+          email,
+          excludeId
+        });
+        if (custConflict) {
+          return {
+            conflictField: custConflict,
+            conflictValue: custConflict === 'username' ? username : email
+          };
+        }
+
+        const genConflict = await serverGeneralUsersProfileStore.hasCredentialConflict({
+          username,
+          email,
+          excludeId
+        });
+        if (genConflict) {
+          return {
+            conflictField: genConflict,
+            conflictValue: genConflict === 'username' ? username : email
+          };
+        }
+
+        return {};
+      }
+    }
+  );
+
 async function resolveUnifiedUserProfile(idOrMemberId: string): Promise<{
   store: 'company' | 'staff' | 'customer' | 'general' | 'binary';
   user: UserProfile;
@@ -443,8 +508,8 @@ async function resolveUnifiedUserProfile(idOrMemberId: string): Promise<{
   const resolved = await _resolveUnifiedUserProfileCore(idOrMemberId);
   if (!resolved) return null;
   const [stored, govState] = await Promise.all([
-    defaultDepartmentGovernanceStore.getStoredUserTerritory(resolved.user.id),
-    defaultDepartmentGovernanceStore.getState()
+    activeDepartmentGovernanceStore.getStoredUserTerritory(resolved.user.id),
+    activeDepartmentGovernanceStore.getState()
   ]);
   const primaryDept = govState.departmentAssignments.find(
     (d) => d.userId === resolved.user.id && d.isPrimary
@@ -469,7 +534,7 @@ async function _resolveUnifiedUserProfileCore(idOrMemberId: string): Promise<{
   const clean = (idOrMemberId || '').trim();
   if (!clean) return null;
 
-  const comp = await defaultCompanyAccountsAuthStore.findAccountSanitized(clean);
+  const comp = await activeCompanyAccountsAuthStore.findAccountSanitized(clean);
   if (comp) {
     return { store: 'company', user: companyAccountToUserProfile(comp) };
   }
@@ -479,7 +544,7 @@ async function _resolveUnifiedUserProfileCore(idOrMemberId: string): Promise<{
     return { store: 'staff', user: staffAccountToUserProfile(staff) };
   }
 
-  const cust = await defaultCustomerLedgerStore.findAccountByUserIdOrCustomerId(clean);
+  const cust = await activeCustomerLedgerStore.findAccountByUserIdOrCustomerId(clean);
   if (cust) {
     return { store: 'customer', user: customerAccountToUserProfile(cust) };
   }
@@ -490,7 +555,7 @@ async function _resolveUnifiedUserProfileCore(idOrMemberId: string): Promise<{
   }
 
   // Fallback for seeded binary members (e.g. AB-1000000008 / usr-cust-001)
-  const treePayload = await defaultBinaryTreeStore.getState();
+  const treePayload = await activeBinaryTreeStore.getState();
   const cleanLower = clean.toLowerCase();
   const node =
     findBinaryTreeNodeById(
@@ -569,10 +634,10 @@ async function listAllSanitizedUnifiedUsers(): Promise<UserProfile[]> {
   const [genList, staffList, compList, custList, territoryMap, govState] = await Promise.all([
     serverGeneralUsersProfileStore.listSanitized(),
     serverStaffAccountsAuthStore.listAllStaffSanitized(),
-    defaultCompanyAccountsAuthStore.listAccountsSanitized(),
-    defaultCustomerLedgerStore.listCustomersSanitized(),
-    defaultDepartmentGovernanceStore.getStoredTerritoryMap(),
-    defaultDepartmentGovernanceStore.getState()
+    activeCompanyAccountsAuthStore.listAccountsSanitized(),
+    activeCustomerLedgerStore.listCustomersSanitized(),
+    activeDepartmentGovernanceStore.getStoredTerritoryMap(),
+    activeDepartmentGovernanceStore.getState()
   ]);
 
   const deptByUser = new Map<string, DepartmentCode>();
@@ -636,7 +701,7 @@ async function syncProfileFieldsToBinaryTree(user: UserProfile): Promise<void> {
     )
   );
   for (const key of candidateKeys) {
-    const res = await defaultBinaryTreeStore.updateMemberProfileFields({
+    const res = await activeBinaryTreeStore.updateMemberProfileFields({
       memberIdOrUserId: key,
       fullName: user.fullName,
       mobile: user.mobileNumber,
@@ -906,7 +971,7 @@ async function updateUnifiedUserProfile(params: {
   ): Promise<{ success: boolean; statusCode?: number; message?: string; user: UserProfile }> => {
     let persistedTerritory: TerritoryAssignment | null = null;
     if (params.allowAdminFields && validatedAdminTerritory?.valid && requiredTerritoryScope) {
-      const terrRes = await defaultDepartmentGovernanceStore.assignUserTerritory({
+      const terrRes = await activeDepartmentGovernanceStore.assignUserTerritory({
         userId: baseUser.id,
         roleCode: validatedAdminTerritory.roleCode,
         scopeLevel: requiredTerritoryScope,
@@ -932,7 +997,7 @@ async function updateUnifiedUserProfile(params: {
       }
       persistedTerritory = terrRes.data;
     } else if (params.allowAdminFields && shouldClearPreviousTerritory) {
-      await defaultDepartmentGovernanceStore.clearUserTerritory({
+      await activeDepartmentGovernanceStore.clearUserTerritory({
         userId: baseUser.id,
         actorId: params.actorId,
         actorName: params.actorName,
@@ -950,7 +1015,7 @@ async function updateUnifiedUserProfile(params: {
         }
       };
     } else {
-      persistedTerritory = await defaultDepartmentGovernanceStore.getStoredUserTerritory(baseUser.id);
+      persistedTerritory = await activeDepartmentGovernanceStore.getStoredUserTerritory(baseUser.id);
     }
 
     return {
@@ -960,7 +1025,7 @@ async function updateUnifiedUserProfile(params: {
   };
 
   if (resolved.store === 'company') {
-    const res = await defaultCompanyAccountsAuthStore.updateCompanyProfile({
+    const res = await activeCompanyAccountsAuthStore.updateCompanyProfile({
       identifierOrUserId: target.binaryCompanyId || target.id,
       allowAdminFields: params.allowAdminFields,
       updates: {
@@ -986,7 +1051,7 @@ async function updateUnifiedUserProfile(params: {
       ['active', 'suspended', 'pending', 'banned'].includes(String(up.accountStatus)) &&
       up.accountStatus !== finalAccount.accountStatus
     ) {
-      const stRes = await defaultCompanyAccountsAuthStore.updateStatusBySuperAdmin({
+      const stRes = await activeCompanyAccountsAuthStore.updateStatusBySuperAdmin({
         identifierOrUserId: target.binaryCompanyId || target.id,
         accountStatus: up.accountStatus
       });
@@ -1102,7 +1167,7 @@ async function updateUnifiedUserProfile(params: {
   }
 
   if (resolved.store === 'customer') {
-    const res = await defaultCustomerLedgerStore.updateCustomerProfile({
+    const res = await activeCustomerLedgerStore.updateCustomerProfile({
       targetId: target.customerId || target.id,
       allowAdminFields: params.allowAdminFields,
       updates: {
@@ -1146,7 +1211,7 @@ async function updateUnifiedUserProfile(params: {
       up.mandatoryAddress?.fullServiceAddress ||
       up.mandatoryAddress?.area ||
       target.mandatoryAddress?.fullServiceAddress;
-    const updatedBin = await defaultBinaryTreeStore.updateMemberProfileFields({
+    const updatedBin = await activeBinaryTreeStore.updateMemberProfileFields({
       memberIdOrUserId: target.customerId || target.id,
       fullName: nextFullName,
       mobile: nextMobile,
@@ -1236,23 +1301,221 @@ async function updateUnifiedUserProfile(params: {
   };
 }
 
-let cachedCompanyPhone = '';
-
 async function refreshCachedCompanyPhone() {
   try {
-    const s = await defaultCompanySettingsStore.getSettings();
+    const s = await activeCompanySettingsStore.getSettings();
     cachedCompanyPhone = (s.officialPhone || '').trim();
   } catch {
     // non-fatal
   }
 }
 
-async function startServer() {
   const app = express();
-  const PORT = 3000;
-
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '5mb' }));
   await refreshCachedCompanyPhone();
+
+  interface ResolvedRequestAuth {
+    authenticated: boolean;
+    session?: VerifiedSessionContext;
+    user?: UserProfile;
+    statusCode?: 401 | 403;
+    reason?: 'missing' | 'invalid' | 'expired' | 'revoked' | 'user_not_found' | 'inactive_account' | 'csrf_failed';
+    message?: string;
+    hadToken?: boolean;
+  }
+
+  const resolveRequestAuthSession = async (
+    req: express.Request,
+    opts?: { skipCsrf?: boolean }
+  ): Promise<ResolvedRequestAuth> => {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
+      return {
+        authenticated: false,
+        statusCode: 401,
+        reason: 'missing',
+        message: '401 Unauthorized: Valid authenticated session required.',
+        hadToken: false
+      };
+    }
+
+    const verified = await sessionStore.verifyToken(extracted.token, {
+      authMethod: extracted.authMethod
+    });
+    if (!('context' in verified)) {
+      const verifyReason = verified.reason;
+      const msg =
+        verifyReason === 'expired'
+          ? '401 Unauthorized: Session expired. Please sign in again.'
+          : verifyReason === 'revoked'
+          ? '401 Unauthorized: Session has been revoked. Please sign in again.'
+          : '401 Unauthorized: Invalid session credentials.';
+      return {
+        authenticated: false,
+        statusCode: 401,
+        reason: verifyReason,
+        message: msg,
+        hadToken: true
+      };
+    }
+
+    const resolvedUser = await resolveUnifiedUserProfile(verified.context.userId);
+    if (!resolvedUser) {
+      await sessionStore.revokeSession(verified.context.sessionId, 'account_not_found');
+      return {
+        authenticated: false,
+        statusCode: 401,
+        reason: 'user_not_found',
+        message: '401 Unauthorized: Session account no longer exists.',
+        hadToken: true
+      };
+    }
+
+    if (resolvedUser.user.accountStatus !== 'active') {
+      return {
+        authenticated: false,
+        statusCode: 403,
+        reason: 'inactive_account',
+        message: `403 Forbidden: Account '${resolvedUser.user.id}' is not active.`,
+        hadToken: true
+      };
+    }
+
+    const method = String(req.method || 'GET').toUpperCase();
+    const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+    if (!opts?.skipCsrf && isMutating && verified.context.authMethod === 'cookie') {
+      const csrfCheck = verifyCsrfForCookieMutation(req, verified.context);
+      if (!csrfCheck.valid) {
+        return {
+          authenticated: false,
+          statusCode: 403,
+          reason: 'csrf_failed',
+          message: csrfCheck.message || '403 Forbidden: Invalid CSRF verification.',
+          hadToken: true
+        };
+      }
+    }
+
+    (req as any).authSession = verified.context;
+    (req as any).authUser = resolvedUser.user;
+    return {
+      authenticated: true,
+      session: verified.context,
+      user: resolvedUser.user
+    };
+  };
+
+  const requireAuthenticatedSession = async (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    try {
+      const auth = await resolveRequestAuthSession(req);
+      if (!auth.authenticated) {
+        if (auth.statusCode === 401 && auth.hadToken) {
+          clearSessionCookies(req, res);
+        }
+        return res.status(auth.statusCode).json({
+          success: false,
+          errorCode: auth.statusCode,
+          error: auth.statusCode === 403 ? 'Forbidden Access' : 'Unauthorized',
+          reason: auth.reason,
+          message: auth.message,
+          timestamp: new Date().toISOString()
+        });
+      }
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  };
+
+  const issueAuthenticatedSessionResponse = async (
+    req: express.Request,
+    res: express.Response,
+    user: { id: string; primaryRole?: string }
+  ) => {
+    const createdSession = await sessionStore.createSession({
+      userId: user.id,
+      primaryRole: normalizeUserRole(user.primaryRole || 'customer'),
+      userAgent: req.get('user-agent') || undefined,
+      ipAddress: req.ip || undefined
+    });
+    setSessionCookies(req, res, {
+      token: createdSession.token,
+      csrfToken: createdSession.csrfToken,
+      ttlSeconds: createdSession.ttlSeconds
+    });
+    return {
+      sessionId: createdSession.session.sessionId,
+      expiresAt: createdSession.session.expiresAt
+    };
+  };
+
+  // Verified Server Session Check (Restores valid sessions on page refresh; rejects expired/revoked)
+  const handleGetSession = async (req: express.Request, res: express.Response) => {
+    try {
+      const auth = await resolveRequestAuthSession(req, { skipCsrf: true });
+      if (!auth.authenticated) {
+        if (auth.hadToken) {
+          clearSessionCookies(req, res);
+        }
+        return res.status(auth.statusCode === 403 ? 403 : 401).json({
+          success: false,
+          authenticated: false,
+          user: null,
+          reason: auth.reason,
+          message: auth.message
+        });
+      }
+      return res.json({
+        success: true,
+        authenticated: true,
+        user: auth.user,
+        session: {
+          sessionId: auth.session.sessionId,
+          expiresAt: auth.session.expiresAt
+        }
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        authenticated: false,
+        user: null,
+        message: err?.message || 'Failed to verify session'
+      });
+    }
+  };
+  app.get('/api/auth/session', handleGetSession);
+  app.get('/api/auth/me', handleGetSession);
+
+  // Server-Side Session Revocation & Cookie Cleanup on Logout
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const extracted = extractSessionToken(req);
+      if (extracted) {
+        const verified = await sessionStore.verifyToken(extracted.token, {
+          authMethod: extracted.authMethod
+        });
+        if (verified.valid) {
+          await sessionStore.revokeSession(verified.context.sessionId, 'user_logout');
+        }
+      }
+      clearSessionCookies(req, res);
+      return res.json({
+        success: true,
+        message: 'সফলভাবে সাইন আউট সম্পন্ন হয়েছে।'
+      });
+    } catch (err: any) {
+      clearSessionCookies(req, res);
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Logout failed'
+      });
+    }
+  });
 
   // API Route: Health Check
   app.get('/api/health', (_req, res) => {
@@ -1262,6 +1525,7 @@ async function startServer() {
       aiEngine: 'Gemini 3.7 Flash + 24/7 Auto-Reply Engine',
       smsGatewayActive: true,
       rbacEnforced: true,
+      sessionAuthEnforced: true,
       timestamp: new Date().toISOString()
     });
   });
@@ -1517,17 +1781,33 @@ Instructions:
    * GET /api/profile/:id -> Own profile OR Super Admin
    * PATCH /api/profile | PUT /api/profile -> Own profile edit OR Super Admin edit
    */
-  app.get('/api/profile/:id', async (req, res) => {
-    try {
-      const requestorRole = (req.headers['x-user-role'] || '').toString().toLowerCase().trim();
-      const requestorId = (req.headers['x-user-id'] || '').toString().trim();
-      if (!requestorId || requestorId.toLowerCase() === 'guest') {
-        return res.status(401).json({
-          success: false,
-          message: '৪০১: প্রোফাইল দেখার জন্য লগইন করা আবশ্যক।'
-        });
-      }
+  const buildUserIdentityKeys = (user: Partial<UserProfile>): Set<string> => {
+    return new Set(
+      [
+        user.id,
+        user.permanentMemberId,
+        user.customerId,
+        user.binaryCompanyId,
+        user.aponUniqueId,
+        user.username
+      ]
+        .filter(Boolean)
+        .map((k) => String(k).trim().toLowerCase())
+    );
+  };
 
+  const hasOverlappingIdentityKey = (a: Partial<UserProfile>, b: Partial<UserProfile>): boolean => {
+    const keysA = buildUserIdentityKeys(a);
+    const keysB = buildUserIdentityKeys(b);
+    for (const k of keysA) {
+      if (keysB.has(k)) return true;
+    }
+    return false;
+  };
+
+  app.get('/api/profile/:id', requireAuthenticatedSession, async (req, res) => {
+    try {
+      const caller = (req as any).authUser as UserProfile;
       const targetId = decodeURIComponent(req.params.id || '').trim();
       const resolvedTarget = await resolveUnifiedUserProfile(targetId);
       if (!resolvedTarget) {
@@ -1537,27 +1817,11 @@ Instructions:
         });
       }
 
-      const resolvedRequestor = await resolveUnifiedUserProfile(requestorId);
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
       const isVerifiedSuperAdmin =
-        resolvedRequestor
-          ? resolvedRequestor.user.primaryRole === 'super_admin' ||
-            resolvedRequestor.user.roles.includes('super_admin')
-          : requestorRole === 'super_admin' && requestorId === FIXED_SUPER_ADMIN_ID;
+        callerRoles.includes('super_admin') || caller.id === FIXED_SUPER_ADMIN_ID;
 
-      const targetKeys = new Set(
-        [
-          resolvedTarget.user.id,
-          resolvedTarget.user.permanentMemberId,
-          resolvedTarget.user.customerId,
-          resolvedTarget.user.binaryCompanyId,
-          resolvedTarget.user.aponUniqueId,
-          resolvedTarget.user.username
-        ]
-          .filter(Boolean)
-          .map((k) => String(k).trim().toLowerCase())
-      );
-
-      const isSelf = targetKeys.has(requestorId.toLowerCase());
+      const isSelf = hasOverlappingIdentityKey(resolvedTarget.user, caller);
       if (!isSelf && !isVerifiedSuperAdmin) {
         return res.status(403).json({
           success: false,
@@ -1578,28 +1842,11 @@ Instructions:
     }
   });
 
-  const decodeHeaderActorName = (raw: unknown, fallback = 'User'): string => {
-    const str = (raw || '').toString().trim();
-    if (!str) return fallback;
-    try {
-      return decodeURIComponent(str);
-    } catch {
-      return str;
-    }
-  };
-
   const handleProfileSaveRequest = async (req: express.Request, res: express.Response) => {
     try {
-      const requestorRole = (req.headers['x-user-role'] || '').toString().toLowerCase().trim();
-      const requestorId = (req.headers['x-user-id'] || '').toString().trim();
-      const requestorName = decodeHeaderActorName(req.headers['x-user-name'], 'User');
-
-      if (!requestorId || requestorId.toLowerCase() === 'guest') {
-        return res.status(401).json({
-          success: false,
-          message: '৪০১: প্রোফাইল আপডেট করার জন্য লগইন করা আবশ্যক।'
-        });
-      }
+      const caller = (req as any).authUser as UserProfile;
+      const requestorId = caller.id;
+      const requestorName = caller.fullName || 'User';
 
       const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
       const requestedTargetId = String(body.targetUserId || body.id || body.userId || requestorId).trim();
@@ -1612,26 +1859,11 @@ Instructions:
         });
       }
 
-      const resolvedRequestor = await resolveUnifiedUserProfile(requestorId);
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
       const isVerifiedSuperAdmin =
-        resolvedRequestor
-          ? resolvedRequestor.user.primaryRole === 'super_admin' ||
-            resolvedRequestor.user.roles.includes('super_admin')
-          : requestorRole === 'super_admin' && requestorId === FIXED_SUPER_ADMIN_ID;
+        callerRoles.includes('super_admin') || caller.id === FIXED_SUPER_ADMIN_ID;
 
-      const targetKeys = new Set(
-        [
-          resolvedTarget.user.id,
-          resolvedTarget.user.permanentMemberId,
-          resolvedTarget.user.customerId,
-          resolvedTarget.user.binaryCompanyId,
-          resolvedTarget.user.aponUniqueId,
-          resolvedTarget.user.username
-        ]
-          .filter(Boolean)
-          .map((k) => String(k).trim().toLowerCase())
-      );
-      const isSelf = targetKeys.has(requestorId.toLowerCase());
+      const isSelf = hasOverlappingIdentityKey(resolvedTarget.user, caller);
 
       if (!isSelf && !isVerifiedSuperAdmin) {
         return res.status(403).json({
@@ -1732,6 +1964,10 @@ Instructions:
         });
       }
 
+      if (result.user.accountStatus !== 'active') {
+        await sessionStore.revokeUserSessions(result.user.id, 'profile_status_inactive');
+      }
+
       // Verify by reading fresh state back from store
       const verifiedReadBack = await resolveUnifiedUserProfile(result.user.id);
       return res.status(200).json({
@@ -1747,57 +1983,35 @@ Instructions:
     }
   };
 
-  app.patch('/api/profile', handleProfileSaveRequest);
-  app.put('/api/profile', handleProfileSaveRequest);
+  app.patch('/api/profile', requireAuthenticatedSession, handleProfileSaveRequest);
+  app.put('/api/profile', requireAuthenticatedSession, handleProfileSaveRequest);
 
-  // RBAC Middleware: Strict Super Admin Security Guard (verifies caller against durable stores; rejects Managing Director & non-Super-Admin roles)
+  // RBAC Middleware: Strict Super Admin Security Guard (verifies caller strictly from authenticated server session; rejects Managing Director & non-Super-Admin roles)
   const verifySuperAdminOnly = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     try {
-      const rawRole = (req.headers['x-user-role'] || req.query.requestorRole || req.body?.requestorRole || '').toString().toLowerCase().trim();
-      const requestorRole = rawRole ? normalizeUserRole(rawRole) : '';
-      const requestorId = (req.headers['x-user-id'] || req.query.requestorId || req.body?.requestorId || '').toString().trim();
-
-      if (!requestorId) {
-        return res.status(401).json({
+      const auth = await resolveRequestAuthSession(req);
+      if (!auth.authenticated) {
+        if (auth.statusCode === 401 && auth.hadToken) {
+          clearSessionCookies(req, res);
+        }
+        return res.status(auth.statusCode).json({
           success: false,
-          errorCode: 401,
-          error: 'Unauthorized',
-          message: '401 Unauthorized: Authenticated Super Admin user ID is required.',
+          errorCode: auth.statusCode,
+          error: auth.statusCode === 403 ? 'Forbidden Access' : 'Unauthorized',
+          reason: auth.reason,
+          message: auth.message,
           timestamp: new Date().toISOString()
         });
       }
 
-      const knownResolved = await resolveUnifiedUserProfile(requestorId);
-      const knownUser = knownResolved?.user;
-
-      if (!knownUser) {
-        console.warn(`[RBAC BLOCKED] Unknown caller ID '${requestorId}' attempted Super Admin endpoint.`);
-        return res.status(403).json({
-          success: false,
-          errorCode: 403,
-          error: 'Forbidden Access',
-          message: `403 Forbidden: Account '${requestorId}' is NOT a verified Super Admin.`,
-          timestamp: new Date().toISOString()
-        });
-      }
-
-      if (knownUser.accountStatus !== 'active') {
-        return res.status(403).json({
-          success: false,
-          errorCode: 403,
-          error: 'Forbidden Access',
-          message: `403 Forbidden: Account '${requestorId}' is not active.`,
-          timestamp: new Date().toISOString()
-        });
-      }
-
+      const knownUser = auth.user;
       const knownRoles = normalizeRoleList(knownUser.roles, knownUser.primaryRole);
       const hasSuperAdminRole =
         knownRoles.includes('super_admin') || knownUser.id === FIXED_SUPER_ADMIN_ID;
 
       // Reject non-Super-Admin roles including managing_director (403)
-      if (!hasSuperAdminRole || (rawRole && requestorRole !== 'super_admin')) {
-        console.warn(`[RBAC BLOCKED] Non-Super-Admin account attempted Super Admin action. StoredRole: '${knownUser.primaryRole}', HeaderRole: '${rawRole}', ID: '${requestorId}'`);
+      if (!hasSuperAdminRole) {
+        console.warn(`[RBAC BLOCKED] Non-Super-Admin account attempted Super Admin action. StoredRole: '${knownUser.primaryRole}', ID: '${knownUser.id}'`);
         return res.status(403).json({
           success: false,
           errorCode: 403,
@@ -1813,29 +2027,24 @@ Instructions:
     }
   };
 
-  /**
-   * Resolves caller identity cleanly from durable stores and validates a specific governance resource/action.
-   */
-  const resolveVerifiedCaller = async (req: express.Request): Promise<UserProfile | null> => {
-    const requestorId = (req.headers['x-user-id'] || req.query.requestorId || req.body?.requestorId || '').toString().trim();
-    if (!requestorId || requestorId.toLowerCase() === 'guest') return null;
-    const resolved = await resolveUnifiedUserProfile(requestorId);
-    return resolved?.user || null;
-  };
-
   const requireGovernancePermission = (resource: GovernanceResourceKey, action: PermissionAction) => {
     return async (req: express.Request, res: express.Response, next: express.NextFunction) => {
       try {
-        const caller = await resolveVerifiedCaller(req);
-        if (!caller) {
-          return res.status(401).json({
+        const auth = await resolveRequestAuthSession(req);
+        if (!auth.authenticated) {
+          if (auth.statusCode === 401 && auth.hadToken) {
+            clearSessionCookies(req, res);
+          }
+          return res.status(auth.statusCode).json({
             success: false,
-            errorCode: 401,
-            error: 'Unauthorized',
-            message: '401 Unauthorized: Valid authenticated session required.'
+            errorCode: auth.statusCode,
+            error: auth.statusCode === 403 ? 'Forbidden Access' : 'Unauthorized',
+            reason: auth.reason,
+            message: auth.message
           });
         }
-        const overrides = await defaultDepartmentGovernanceStore.getPermissionOverridesForUser(caller.id);
+        const caller = auth.user;
+        const overrides = await activeDepartmentGovernanceStore.getPermissionOverridesForUser(caller.id);
         if (!hasResourcePermission(caller, resource, action, overrides)) {
           return res.status(403).json({
             success: false,
@@ -1919,10 +2128,14 @@ Instructions:
         return res.status(created.statusCode || 400).json({ success: false, message: created.message });
       }
 
+      const outgoingUser = sanitizeOutgoingProfile(created.user);
+      const session = await issueAuthenticatedSessionResponse(req, res, outgoingUser);
+
       return res.status(201).json({
         success: true,
         message: created.message,
-        user: sanitizeOutgoingProfile(created.user)
+        user: outgoingUser,
+        session
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'নিবন্ধন সম্পন্ন করতে সমস্যা হয়েছে।' });
@@ -1935,7 +2148,8 @@ Instructions:
    */
   app.get('/api/admin/active-users', verifySuperAdminOnly, async (req, res) => {
     try {
-      const requestorId = (req.headers['x-user-id'] || req.query.requestorId || '').toString();
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
       const search = (req.query.search || '').toString().toLowerCase();
       const rawRoleFilter = (req.query.role || 'all').toString().trim().toLowerCase();
       const roleFilter = rawRoleFilter !== 'all' ? normalizeUserRole(rawRoleFilter) : 'all';
@@ -2050,8 +2264,9 @@ Instructions:
    */
   app.post('/api/admin/active-users', verifySuperAdminOnly, async (req, res) => {
     try {
-      const requestorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const requestorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
+      const requestorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       if (!body.primaryRole || !isApprovedRole(body.primaryRole)) {
         return res.status(400).json({
@@ -2158,7 +2373,7 @@ Instructions:
       }
 
       if (validatedTerr?.valid && requiredScope) {
-        const terrRes = await defaultDepartmentGovernanceStore.assignUserTerritory({
+        const terrRes = await activeDepartmentGovernanceStore.assignUserTerritory({
           userId: result.user.id,
           roleCode: validatedTerr.roleCode,
           scopeLevel: requiredScope,
@@ -2219,8 +2434,9 @@ Instructions:
    */
   const handleSuperAdminUserEdit = async (req: express.Request, res: express.Response) => {
     try {
-      const requestorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const requestorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
+      const requestorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const userId = decodeURIComponent(req.params.id || '').trim();
 
       const result = await updateUnifiedUserProfile({
@@ -2240,6 +2456,9 @@ Instructions:
 
       const verifiedReadBack = await resolveUnifiedUserProfile(result.user.id);
       const savedUser = verifiedReadBack?.user || result.user;
+      if (savedUser.accountStatus !== 'active') {
+        await sessionStore.revokeUserSessions(savedUser.id, 'admin_account_status_inactive');
+      }
 
       return res.json({
         success: true,
@@ -2259,8 +2478,9 @@ Instructions:
    */
   app.patch('/api/admin/active-users/:id/status', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const userId = decodeURIComponent(req.params.id || '').trim();
       const nextStatus = String(req.body?.accountStatus || '').trim() as AccountStatus;
 
@@ -2287,7 +2507,7 @@ Instructions:
       }
 
       if (resolved.store === 'company') {
-        const compRes = await defaultCompanyAccountsAuthStore.updateStatusBySuperAdmin({
+        const compRes = await activeCompanyAccountsAuthStore.updateStatusBySuperAdmin({
           identifierOrUserId: resolved.user.binaryCompanyId || resolved.user.id,
           accountStatus: nextStatus
         });
@@ -2313,7 +2533,7 @@ Instructions:
             : nextStatus === 'banned'
               ? 'suspended'
               : nextStatus;
-        const custRes = await defaultCustomerLedgerStore.updateStatusBySuperAdmin({
+        const custRes = await activeCustomerLedgerStore.updateStatusBySuperAdmin({
           targetId: resolved.user.customerId || resolved.user.id,
           accountStatus: custStatus
         });
@@ -2324,6 +2544,10 @@ Instructions:
           accountStatus: nextStatus
         });
         if (!genRes.success) return res.status(genRes.statusCode).json(genRes);
+      }
+
+      if (nextStatus !== 'active') {
+        await sessionStore.revokeUserSessions(resolved.user.id, 'account_status_changed');
       }
 
       const verifiedReadBack = await resolveUnifiedUserProfile(resolved.user.id);
@@ -2342,8 +2566,9 @@ Instructions:
    */
   app.post('/api/admin/active-users/:id/reset-password', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const userId = decodeURIComponent(req.params.id || '').trim();
       const newPassword = String(req.body?.newPassword || '');
       const mustChangePassword = Boolean(req.body?.mustChangePassword);
@@ -2362,7 +2587,7 @@ Instructions:
 
       let resetResult: { success: boolean; statusCode: number; message: string };
       if (resolved.store === 'company') {
-        resetResult = await defaultCompanyAccountsAuthStore.resetPasswordBySuperAdmin({
+        resetResult = await activeCompanyAccountsAuthStore.resetPasswordBySuperAdmin({
           identifierOrUserId: resolved.user.binaryCompanyId || resolved.user.id,
           newPassword,
           forceChangeOnNextLogin: mustChangePassword
@@ -2376,7 +2601,7 @@ Instructions:
           actorName
         });
       } else if (resolved.store === 'customer') {
-        resetResult = await defaultCustomerLedgerStore.resetPasswordBySuperAdmin({
+        resetResult = await activeCustomerLedgerStore.resetPasswordBySuperAdmin({
           targetId: resolved.user.customerId || resolved.user.id,
           newPassword
         });
@@ -2391,6 +2616,8 @@ Instructions:
       if (!resetResult.success) {
         return res.status(resetResult.statusCode || 400).json(resetResult);
       }
+
+      await sessionStore.revokeUserSessions(resolved.user.id, 'admin_password_reset');
 
       // Optional Supabase Auth Admin API sync when service role key is provisioned server-side
       const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -2450,7 +2677,7 @@ Instructions:
       }
 
       // Check Binary Tree descendant/referral integrity before deleting any user
-      const treeState = await defaultBinaryTreeStore.getState();
+      const treeState = await activeBinaryTreeStore.getState();
       const targetNode = findBinaryTreeNodeById(
         treeState.treeState.nodes,
         resolved.user.customerId || resolved.user.binaryCompanyId || resolved.user.id,
@@ -2470,7 +2697,7 @@ Instructions:
       } else if (resolved.store === 'customer') {
         const protectSet = new Set<string>([FIXED_SUPER_ADMIN_ID, 'AB-1000000001']);
         if (targetNode) protectSet.add(targetNode.id);
-        delRes = await defaultCustomerLedgerStore.deleteCustomerSafely({
+        delRes = await activeCustomerLedgerStore.deleteCustomerSafely({
           targetId: resolved.user.customerId || resolved.user.id,
           protectedIds: protectSet
         });
@@ -2485,6 +2712,9 @@ Instructions:
           message: delRes.message
         });
       }
+
+      await sessionStore.revokeUserSessions(resolved.user.id, 'account_deleted');
+
       return res.json({
         success: true,
         message: delRes.message
@@ -2501,7 +2731,7 @@ Instructions:
   app.post('/api/admin/cleanup-fake-users', verifySuperAdminOnly, async (req, res) => {
     try {
       const dryRun = Boolean(req.body?.dryRun);
-      const treeState = await defaultBinaryTreeStore.getState();
+      const treeState = await activeBinaryTreeStore.getState();
       const protectIds = new Set<string>([FIXED_SUPER_ADMIN_ID, 'AB-1000000001', 'usr-company-root']);
 
       // Protect any user linked to a genuine binary node with descendants or PV > 0
@@ -2533,9 +2763,15 @@ Instructions:
           ]);
 
       const demoAppIds = new Set(['APP-000001', 'APP-000002', 'APP-000003', 'APP-000004', 'APP-000005', 'APP-000006']);
-      const removedApps = await defaultRoleApplicationsStore.purgeDemoApplications(demoAppIds, dryRun);
+      const removedApps = await activeRoleApplicationsStore.purgeDemoApplications(demoAppIds, dryRun);
 
       const removedUserIds = [...genPurge.removedIds, ...staffPurge.removedIds];
+      if (!dryRun) {
+        for (const uid of removedUserIds) {
+          await sessionStore.revokeUserSessions(uid, 'demo_account_cleanup');
+        }
+      }
+
       return res.json({
         success: true,
         dryRun,
@@ -2557,7 +2793,8 @@ Instructions:
    */
   app.post('/api/admin/change-password', verifySuperAdminOnly, async (req, res) => {
     try {
-      const requestorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
       const { currentPassword, newPassword, targetUserId } = req.body || {};
 
       if (!newPassword || String(newPassword).length < 6) {
@@ -2568,20 +2805,29 @@ Instructions:
       }
 
       const effectiveTarget = String(targetUserId || requestorId || FIXED_SUPER_ADMIN_ID).trim();
+      const resolvedTarget = await resolveUnifiedUserProfile(effectiveTarget);
+      const isChangingOwn =
+        effectiveTarget === requestorId ||
+        (resolvedTarget ? hasOverlappingIdentityKey(resolvedTarget.user, actorUser) : false);
 
-      if (effectiveTarget === FIXED_SUPER_ADMIN_ID || effectiveTarget === requestorId) {
+      if (effectiveTarget === FIXED_SUPER_ADMIN_ID || isChangingOwn) {
         if (!currentPassword) {
           return res.status(400).json({
             success: false,
             message: 'নিরাপত্তার জন্য বর্তমান পাসওয়ার্ড প্রদান করা আবশ্যক।'
           });
         }
-        if (effectiveTarget === 'AB-1000000001' || effectiveTarget === 'usr-company-root') {
-          const compRes = await defaultCompanyAccountsAuthStore.changePassword({
+        if (effectiveTarget === 'AB-1000000001' || effectiveTarget === 'usr-company-root' || resolvedTarget?.store === 'company') {
+          const compRes = await activeCompanyAccountsAuthStore.changePassword({
             identifierOrUserId: effectiveTarget,
             currentPassword: String(currentPassword),
             newPassword: String(newPassword)
           });
+          if (compRes.success && resolvedTarget) {
+            await sessionStore.revokeUserSessions(resolvedTarget.user.id, 'password_changed');
+            const session = await issueAuthenticatedSessionResponse(req, res, resolvedTarget.user);
+            return res.status(compRes.statusCode).json({ ...compRes, session });
+          }
           return res.status(compRes.statusCode).json(compRes);
         }
         const genRes = await serverGeneralUsersProfileStore.changeOwnPassword({
@@ -2589,6 +2835,12 @@ Instructions:
           currentPassword: String(currentPassword),
           newPassword: String(newPassword)
         });
+        if (genRes.success) {
+          const revTargetId = resolvedTarget?.user.id || effectiveTarget;
+          await sessionStore.revokeUserSessions(revTargetId, 'password_changed');
+          const session = await issueAuthenticatedSessionResponse(req, res, resolvedTarget?.user || actorUser);
+          return res.status(genRes.statusCode).json({ ...genRes, session });
+        }
         return res.status(genRes.statusCode).json(genRes);
       }
 
@@ -2597,6 +2849,9 @@ Instructions:
         newPassword: String(newPassword),
         forceChangeOnNextLogin: Boolean(req.body?.mustChangePassword)
       });
+      if (resetRes.success) {
+        await sessionStore.revokeUserSessions(resolvedTarget?.user.id || effectiveTarget, 'admin_password_reset');
+      }
       return res.status(resetRes.statusCode).json(resetRes);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Super Admin password update failed' });
@@ -2627,16 +2882,12 @@ Instructions:
   /**
    * SYSTEM STATS ENDPOINT
    */
-  app.get('/api/admin/system-stats', async (req, res) => {
-    const rawRole = (req.headers['x-user-role'] || req.query.requestorRole || '').toString().toLowerCase().trim();
-    const requestorRole = rawRole ? normalizeUserRole(rawRole) : '';
+  app.get('/api/admin/system-stats', requireAuthenticatedSession, async (req, res) => {
+    const caller = (req as any).authUser as UserProfile;
+    const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
+    const allowedRoles: UserRole[] = ['super_admin', 'managing_director', 'divisional_admin', 'district_admin'];
 
-    if (
-      requestorRole !== 'super_admin' &&
-      requestorRole !== 'managing_director' &&
-      requestorRole !== 'divisional_admin' &&
-      requestorRole !== 'district_admin'
-    ) {
+    if (!callerRoles.some((r) => allowedRoles.includes(r))) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
 
@@ -2747,19 +2998,35 @@ Instructions:
     }
   ];
 
-  // Helper middleware for Finance authorization (Strict 12-role RBAC)
-  const verifyFinanceAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const rawRole = (req.headers['x-user-role'] || req.query.requestorRole || req.body?.requestorRole || '').toString().toLowerCase().trim();
-    const role = rawRole ? normalizeUserRole(rawRole) : '';
-    const allowed = ['super_admin', 'managing_director', 'account_officer', 'divisional_admin', 'district_admin'];
-    if (!allowed.includes(role)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Forbidden Access',
-        message: '403 Forbidden: Authorized Account Officer or Executive access required.'
-      });
+  // Helper middleware for Finance authorization (Strict 12-role RBAC via verified server session)
+  const verifyFinanceAuth = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    try {
+      const auth = await resolveRequestAuthSession(req);
+      if (!auth.authenticated) {
+        if (auth.statusCode === 401 && auth.hadToken) {
+          clearSessionCookies(req, res);
+        }
+        return res.status(auth.statusCode).json({
+          success: false,
+          errorCode: auth.statusCode,
+          error: auth.statusCode === 403 ? 'Forbidden Access' : 'Unauthorized',
+          reason: auth.reason,
+          message: auth.message
+        });
+      }
+      const callerRoles = normalizeRoleList(auth.user.roles, auth.user.primaryRole);
+      const allowed: UserRole[] = ['super_admin', 'managing_director', 'account_officer', 'divisional_admin', 'district_admin'];
+      if (!callerRoles.some((r) => allowed.includes(r))) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden Access',
+          message: '403 Forbidden: Authorized Account Officer or Executive access required.'
+        });
+      }
+      return next();
+    } catch (err) {
+      return next(err);
     }
-    next();
   };
 
   app.get('/api/finance/overview', verifyFinanceAuth, (req, res) => {
@@ -2840,7 +3107,7 @@ Instructions:
   app.get('/api/applications/vacancies', async (_req, res) => {
     try {
       const allUsers = await listAllSanitizedUnifiedUsers();
-      const summary = await defaultRoleApplicationsStore.getVacanciesSummary(allUsers);
+      const summary = await activeRoleApplicationsStore.getVacanciesSummary(allUsers);
       return res.json({
         success: true,
         data: summary,
@@ -2862,7 +3129,7 @@ Instructions:
       if (!q) {
         return res.status(400).json({ success: false, message: 'ট্র্যাকিং আইডি বা মোবাইল নম্বর প্রদান করুন।' });
       }
-      const view = await defaultRoleApplicationsStore.trackApplicationPublic(q);
+      const view = await activeRoleApplicationsStore.trackApplicationPublic(q);
       if (!view) {
         return res.status(404).json({ success: false, message: 'কোনো আবেদন খুঁজে পাওয়া যায়নি।' });
       }
@@ -2881,7 +3148,7 @@ Instructions:
   app.post('/api/applications/submit', async (req, res) => {
     try {
       const allUsers = await listAllSanitizedUnifiedUsers();
-      const result = await defaultRoleApplicationsStore.submitApplication({
+      const result = await activeRoleApplicationsStore.submitApplication({
         body: req.body && typeof req.body === 'object' ? req.body : {},
         existingUsers: allUsers
       });
@@ -2915,7 +3182,7 @@ Instructions:
   app.get('/api/applications', verifySuperAdminOnly, async (req, res) => {
     try {
       const { role, status, division, search } = req.query;
-      const filtered = await defaultRoleApplicationsStore.listApplications({
+      const filtered = await activeRoleApplicationsStore.listApplications({
         role: role ? String(role) : undefined,
         status: status ? String(status) : undefined,
         division: division ? String(division) : undefined,
@@ -2938,7 +3205,7 @@ Instructions:
    */
   app.get('/api/applications/audit-logs', verifySuperAdminOnly, async (_req, res) => {
     try {
-      const logs = await defaultRoleApplicationsStore.listAuditLogs();
+      const logs = await activeRoleApplicationsStore.listAuditLogs();
       return res.json({
         success: true,
         data: logs,
@@ -2955,7 +3222,7 @@ Instructions:
    */
   app.get('/api/applications/super-admin-notifications', verifySuperAdminOnly, async (_req, res) => {
     try {
-      const notifications = await defaultRoleApplicationsStore.listNotifications();
+      const notifications = await activeRoleApplicationsStore.listNotifications();
       return res.json({
         success: true,
         data: notifications,
@@ -2974,15 +3241,16 @@ Instructions:
   app.get('/api/applications/:id', verifySuperAdminOnly, async (req, res) => {
     try {
       const id = decodeURIComponent(req.params.id || '').trim();
-      const requestorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const requestorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
+      const requestorName = actorUser.fullName || 'Mirza Khatib Uddin';
 
-      const appItem = await defaultRoleApplicationsStore.findApplicationById(id);
+      const appItem = await activeRoleApplicationsStore.findApplicationById(id);
       if (!appItem) {
         return res.status(404).json({ success: false, message: 'Application record not found.' });
       }
 
-      await defaultRoleApplicationsStore.recordApplicationViewedAudit({
+      await activeRoleApplicationsStore.recordApplicationViewedAudit({
         applicationId: appItem.applicationId || appItem.id,
         applicantName: appItem.fullName,
         appliedPosition: appItem.appliedPosition,
@@ -3009,8 +3277,9 @@ Instructions:
     try {
       const id = decodeURIComponent(req.params.id || '').trim();
       const { action, reason, note, requestedInfoText } = req.body || {};
-      const requestorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const requestorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
+      const requestorName = actorUser.fullName || 'Mirza Khatib Uddin';
 
       const act = String(action || '').trim().toLowerCase();
       if (
@@ -3021,7 +3290,7 @@ Instructions:
         act === 'add_internal_note' ||
         act === 'cancel'
       ) {
-        const result = await defaultRoleApplicationsStore.processSuperAdminNonApprovalAction({
+        const result = await activeRoleApplicationsStore.processSuperAdminNonApprovalAction({
           idOrTracking: id,
           action: act,
           reason: typeof reason === 'string' ? reason : undefined,
@@ -3046,7 +3315,7 @@ Instructions:
 
       const allUsers = await listAllSanitizedUnifiedUsers();
 
-      const commitRes = await defaultRoleApplicationsStore.prepareAndCommitApproval({
+      const commitRes = await activeRoleApplicationsStore.prepareAndCommitApproval({
         idOrTracking: id,
         existingUsers: allUsers,
         actorId: requestorId,
@@ -3227,7 +3496,7 @@ Instructions:
           }
 
           // Persist authoritative department assignment
-          const deptRes = await defaultDepartmentGovernanceStore.assignUserDepartment({
+          const deptRes = await activeDepartmentGovernanceStore.assignUserDepartment({
             userId: targetUserId,
             departmentCode,
             isPrimary: true,
@@ -3245,7 +3514,7 @@ Instructions:
 
           // Persist strict geographic territory for divisional / district / upazila / delivery_admin
           if (requiredTerrScope) {
-            const terrRes = await defaultDepartmentGovernanceStore.assignUserTerritory({
+            const terrRes = await activeDepartmentGovernanceStore.assignUserTerritory({
               userId: targetUserId,
               roleCode: approvedRole,
               scopeLevel: requiredTerrScope,
@@ -3284,7 +3553,7 @@ Instructions:
             for (const [resource, flags] of Object.entries(DELIVERY_ADMIN_EXPLICIT_PERMISSIONS) as Array<
               [GovernanceResourceKey, { view: boolean; manage: boolean; approve: boolean }]
             >) {
-              const ovRes = await defaultDepartmentGovernanceStore.setUserPermissionOverride({
+              const ovRes = await activeDepartmentGovernanceStore.setUserPermissionOverride({
                 targetUser: resolvedFresh.user,
                 resource,
                 flags,
@@ -3347,9 +3616,10 @@ Instructions:
   app.delete('/api/applications/:id', verifySuperAdminOnly, async (req, res) => {
     try {
       const id = decodeURIComponent(req.params.id || '').trim();
-      const requestorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString().trim();
-      const requestorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
-      const result = await defaultRoleApplicationsStore.deleteApplication({
+      const actorUser = (req as any).authUser as UserProfile;
+      const requestorId = actorUser.id;
+      const requestorName = actorUser.fullName || 'Mirza Khatib Uddin';
+      const result = await activeRoleApplicationsStore.deleteApplication({
         idOrTracking: id,
         actorId: requestorId,
         actorName: requestorName
@@ -3365,32 +3635,47 @@ Instructions:
    * BINARY TREE, AB- REGISTRATION, MIGRATION & EMAIL DELIVERY API
    * =========================================================================
    */
-  const verifyAdminOrSuperAdmin = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const rawRole = (req.headers['x-user-role'] || req.query.requestorRole || '').toString().toLowerCase().trim();
-    const requestorRole = rawRole ? normalizeUserRole(rawRole) : '';
-    const requestorId = (req.headers['x-user-id'] || req.query.requestorId || '').toString().trim();
-    const isAllowed =
-      requestorRole === 'super_admin' ||
-      requestorRole === 'divisional_admin' ||
-      requestorRole === 'district_admin' ||
-      requestorId === FIXED_SUPER_ADMIN_ID ||
-      requestorId === 'APON-SADMIN-001' ||
-      requestorId === 'AponSA-000001';
+  const verifyAdminOrSuperAdmin = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    try {
+      const auth = await resolveRequestAuthSession(req);
+      if (!auth.authenticated) {
+        if (auth.statusCode === 401 && auth.hadToken) {
+          clearSessionCookies(req, res);
+        }
+        return res.status(auth.statusCode).json({
+          success: false,
+          statusCode: auth.statusCode,
+          error: auth.statusCode === 403 ? 'Forbidden Access' : 'Unauthorized',
+          reason: auth.reason,
+          message: auth.message
+        });
+      }
 
-    if (!isAllowed) {
-      return res.status(403).json({
-        success: false,
-        statusCode: 403,
-        error: 'Forbidden Access',
-        message: '403 Forbidden: Administrative privileges required to view migration mappings or email logs.'
-      });
+      const caller = auth.user;
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
+      const isAllowed =
+        callerRoles.includes('super_admin') ||
+        callerRoles.includes('divisional_admin') ||
+        callerRoles.includes('district_admin') ||
+        caller.id === FIXED_SUPER_ADMIN_ID;
+
+      if (!isAllowed) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          error: 'Forbidden Access',
+          message: '403 Forbidden: Administrative privileges required to access full binary network administration.'
+        });
+      }
+      return next();
+    } catch (err) {
+      return next(err);
     }
-    next();
   };
 
-  app.get('/api/network/tree', async (_req, res) => {
+  app.get('/api/network/tree', verifyAdminOrSuperAdmin, async (_req, res) => {
     try {
-      const payload = await defaultBinaryTreeStore.getState();
+      const payload = await activeBinaryTreeStore.getState();
       res.json({
         success: true,
         treeState: payload.treeState,
@@ -3403,14 +3688,15 @@ Instructions:
     }
   });
 
-  app.get('/api/network/tree/subtree/:companyId?', async (req, res) => {
+  app.get('/api/network/tree/subtree/:companyId?', requireAuthenticatedSession, async (req, res) => {
     try {
-      const companyId = String(req.params.companyId || req.query.companyId || '').trim();
-      const requestorRole = req.header('x-user-role') || '';
-      const requestorUserId = req.header('x-user-id') || '';
-      const requestorCompanyId = req.header('x-company-id') || '';
+      const caller = (req as any).authUser as UserProfile;
+      const companyId = String(req.params.companyId || req.query.companyId || caller.binaryCompanyId || caller.customerId || '').trim();
+      const requestorRole = caller.primaryRole;
+      const requestorUserId = caller.id;
+      const requestorCompanyId = caller.binaryCompanyId || caller.customerId || '';
 
-      const result = await defaultBinaryTreeStore.getIsolatedSubtree({
+      const result = await activeBinaryTreeStore.getIsolatedSubtree({
         targetCompanyId: companyId,
         requestorRole,
         requestorUserId,
@@ -3436,7 +3722,7 @@ Instructions:
           message: 'referralId query parameter is required.'
         });
       }
-      const preview = await defaultBinaryTreeStore.previewPlacementByReferral(referralId);
+      const preview = await activeBinaryTreeStore.previewPlacementByReferral(referralId);
       return res.status(preview.found ? 200 : 404).json({
         found: preview.found,
         message: preview.message,
@@ -3466,7 +3752,7 @@ Instructions:
           message: 'referralId query parameter is required.'
         });
       }
-      const result = await defaultBinaryTreeStore.validateReferral(referralId);
+      const result = await activeBinaryTreeStore.validateReferral(referralId);
       return res.status(result.statusCode || (result.valid ? 200 : 400)).json({
         valid: result.valid,
         statusCode: result.statusCode,
@@ -3489,7 +3775,7 @@ Instructions:
     try {
       const parentId = String(req.query.parentId || '').trim();
       const q = String(req.query.q || '').trim();
-      const { inspection, candidates } = await defaultBinaryTreeStore.inspectPlacementParent(
+      const { inspection, candidates } = await activeBinaryTreeStore.inspectPlacementParent(
         parentId || undefined,
         q || undefined
       );
@@ -3530,10 +3816,26 @@ Instructions:
         process.env.APP_URL ||
         `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
       const body = req.body || {};
-      const requestorRole = (req.header('x-user-role') || '').trim().toLowerCase();
-      const requestorUserId = (req.header('x-user-id') || '').trim();
 
-      const result = await defaultBinaryTreeStore.registerCustomerAtomically({
+      let requestorRole = 'customer';
+      let requestorUserId = '';
+      const auth = await resolveRequestAuthSession(req);
+      if (auth.authenticated) {
+        requestorRole = auth.user.primaryRole;
+        requestorUserId = auth.user.id;
+      } else if (auth.statusCode === 403 || auth.hadToken) {
+        if (auth.statusCode === 401) {
+          clearSessionCookies(req, res);
+        }
+        return res.status(auth.statusCode).json({
+          success: false,
+          statusCode: auth.statusCode,
+          reason: auth.reason,
+          message: auth.message
+        });
+      }
+
+      const result = await activeBinaryTreeStore.registerCustomerAtomically({
         ...body,
         requestorRole,
         requestorUserId,
@@ -3542,7 +3844,7 @@ Instructions:
       if (result.success && result.registeredMember && result.customerId) {
         const regMember = result.registeredMember;
         try {
-          await defaultCustomerLedgerStore.upsertRegisteredCustomerAccount({
+          await activeCustomerLedgerStore.upsertRegisteredCustomerAccount({
             userId: regMember.userId,
             customerId: result.customerId,
             username: regMember.username || regMember.mobile || result.customerId,
@@ -3577,35 +3879,25 @@ Instructions:
     }
   });
 
-  app.get('/api/network/customer-dashboard/:customerId', async (req, res) => {
+  app.get('/api/network/customer-dashboard/:customerId', requireAuthenticatedSession, async (req, res) => {
     try {
+      const caller = (req as any).authUser as UserProfile;
       const cleanTarget = String(req.params.customerId || '').trim();
-      const requestorRole = (req.header('x-user-role') || '').trim().toLowerCase();
-      const requestorUserId = (req.header('x-user-id') || '').trim();
-      const requestorCompanyId = (req.header('x-company-id') || '').trim();
+      const requestorUserId = caller.id;
+      const requestorCompanyId = caller.binaryCompanyId || caller.customerId || '';
 
-      if (!requestorUserId || requestorUserId === 'guest' || !requestorRole) {
-        return res.status(403).json({
-          success: false,
-          statusCode: 403,
-          errorCode: 'ACCESS_DENIED',
-          message: 'Access Denied: অনুগ্রহ করে লগইন করুন।'
-        });
-      }
-
-      const payload = await defaultBinaryTreeStore.getState();
+      const payload = await activeBinaryTreeStore.getState();
       const nodes = payload.treeState.nodes;
       const mappings = payload.treeState.idMigrationMappings;
       const targetNode = findBinaryTreeNodeById(nodes, cleanTarget, mappings);
-      const ledgerAccount = await defaultCustomerLedgerStore.findAccountByUserIdOrCustomerId(cleanTarget);
+      const ledgerAccount = await activeCustomerLedgerStore.findAccountByUserIdOrCustomerId(cleanTarget);
 
-      const normReqRole = requestorRole ? normalizeUserRole(requestorRole) : '';
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
       const isKnownAdmin =
-        normReqRole === 'super_admin' ||
-        normReqRole === 'divisional_admin' ||
-        normReqRole === 'district_admin' ||
+        callerRoles.includes('super_admin') ||
+        callerRoles.includes('divisional_admin') ||
+        callerRoles.includes('district_admin') ||
         requestorUserId === FIXED_SUPER_ADMIN_ID ||
-        requestorUserId === 'APON-SADMIN-001' ||
         requestorUserId === 'usr-company-root';
 
       if (!targetNode && !ledgerAccount) {
@@ -3637,7 +3929,7 @@ Instructions:
       const appOrigin =
         process.env.APP_URL ||
         `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
-      const summary = await defaultCustomerLedgerStore.getCustomerDashboardSummary({
+      const summary = await activeCustomerLedgerStore.getCustomerDashboardSummary({
         targetCustomerId: cleanTarget,
         nodes,
         mappings,
@@ -3667,21 +3959,14 @@ Instructions:
     }
   });
 
-  app.post('/api/network/activate-package', async (req, res) => {
+  app.post('/api/network/activate-package', requireAuthenticatedSession, async (req, res) => {
     try {
-      const requestorRole = (req.header('x-user-role') || '').trim().toLowerCase();
-      const requestorUserId = (req.header('x-user-id') || '').trim();
-      const requestorCompanyId = (req.header('x-company-id') || '').trim();
-      if (!requestorUserId || requestorUserId === 'guest') {
-        return res.status(403).json({
-          success: false,
-          statusCode: 403,
-          message: 'Access Denied: প্যাকেজ অ্যাক্টিভ করতে লগইন প্রয়োজন।'
-        });
-      }
+      const caller = (req as any).authUser as UserProfile;
+      const requestorUserId = caller.id;
+      const requestorCompanyId = caller.binaryCompanyId || caller.customerId || '';
 
       const { customerId, packageId, paymentSource, orderOrPaymentRef } = req.body || {};
-      const statePayload = await defaultBinaryTreeStore.getState();
+      const statePayload = await activeBinaryTreeStore.getState();
       const nodes = statePayload.treeState.nodes;
       const mappings = statePayload.treeState.idMigrationMappings;
       const targetNode = findBinaryTreeNodeById(
@@ -3698,11 +3983,11 @@ Instructions:
         });
       }
 
-      const normReqRole = requestorRole ? normalizeUserRole(requestorRole) : '';
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
       const isAdmin =
-        normReqRole === 'super_admin' ||
-        normReqRole === 'divisional_admin' ||
-        normReqRole === 'district_admin' ||
+        callerRoles.includes('super_admin') ||
+        callerRoles.includes('divisional_admin') ||
+        callerRoles.includes('district_admin') ||
         requestorUserId === FIXED_SUPER_ADMIN_ID ||
         requestorUserId === 'usr-company-root';
 
@@ -3718,7 +4003,7 @@ Instructions:
         ? findBinaryTreeNodeById(nodes, targetNode.sponsorId, mappings)
         : undefined;
 
-      const ledgerRes = await defaultCustomerLedgerStore.recordPackageActivationLedger({
+      const ledgerRes = await activeCustomerLedgerStore.recordPackageActivationLedger({
         userId: targetNode.userId || requestorUserId,
         customerId: targetNode.id,
         packageId: String(packageId || ''),
@@ -3755,7 +4040,7 @@ Instructions:
         hasActivePackage: true
       });
 
-      const treeRes = await defaultBinaryTreeStore.activateMemberPackageOnTree({
+      const treeRes = await activeBinaryTreeStore.activateMemberPackageOnTree({
         memberId: targetNode.id,
         packageId: ledgerRes.pkg.id,
         packageName: ledgerRes.pkg.nameBn,
@@ -3768,7 +4053,7 @@ Instructions:
         process.env.APP_URL ||
         `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
       const refreshedState = treeRes.treeState?.nodes || nodes;
-      const summary = await defaultCustomerLedgerStore.getCustomerDashboardSummary({
+      const summary = await activeCustomerLedgerStore.getCustomerDashboardSummary({
         targetCustomerId: targetNode.id,
         nodes: refreshedState,
         mappings,
@@ -3792,17 +4077,14 @@ Instructions:
     }
   });
 
-  app.post('/api/network/wallet/withdrawal', async (req, res) => {
+  app.post('/api/network/wallet/withdrawal', requireAuthenticatedSession, async (req, res) => {
     try {
-      const requestorRole = (req.header('x-user-role') || '').trim().toLowerCase();
-      const requestorUserId = (req.header('x-user-id') || '').trim();
-      const requestorCompanyId = (req.header('x-company-id') || '').trim();
-      if (!requestorUserId || requestorUserId === 'guest') {
-        return res.status(403).json({ success: false, statusCode: 403, message: 'Access Denied' });
-      }
+      const caller = (req as any).authUser as UserProfile;
+      const requestorUserId = caller.id;
+      const requestorCompanyId = caller.binaryCompanyId || caller.customerId || '';
 
       const { customerId, amount, method, accountDetails } = req.body || {};
-      const statePayload = await defaultBinaryTreeStore.getState();
+      const statePayload = await activeBinaryTreeStore.getState();
       const targetNode = findBinaryTreeNodeById(
         statePayload.treeState.nodes,
         String(customerId || requestorCompanyId || requestorUserId),
@@ -3811,16 +4093,16 @@ Instructions:
       const targetCustomerId = targetNode?.id || String(customerId || requestorCompanyId || '');
       const targetUserId = targetNode?.userId || requestorUserId;
 
-      const normReqRole = requestorRole ? normalizeUserRole(requestorRole) : '';
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
       const isAdmin =
-        normReqRole === 'super_admin' ||
-        normReqRole === 'divisional_admin' ||
-        normReqRole === 'district_admin';
-      if (!isAdmin && targetUserId !== requestorUserId) {
+        callerRoles.includes('super_admin') ||
+        callerRoles.includes('divisional_admin') ||
+        callerRoles.includes('district_admin');
+      if (!isAdmin && targetUserId !== requestorUserId && targetCustomerId !== requestorCompanyId) {
         return res.status(403).json({ success: false, statusCode: 403, message: 'Access Denied' });
       }
 
-      const txRes = await defaultCustomerLedgerStore.recordWalletTransaction({
+      const txRes = await activeCustomerLedgerStore.recordWalletTransaction({
         userId: targetUserId,
         customerId: targetCustomerId,
         walletType: 'commission',
@@ -3836,7 +4118,7 @@ Instructions:
         return res.status(txRes.statusCode).json(txRes);
       }
 
-      const summary = await defaultCustomerLedgerStore.getCustomerDashboardSummary({
+      const summary = await activeCustomerLedgerStore.getCustomerDashboardSummary({
         targetCustomerId: targetCustomerId || targetUserId,
         nodes: statePayload.treeState.nodes,
         mappings: statePayload.treeState.idMigrationMappings
@@ -3857,7 +4139,7 @@ Instructions:
   app.post('/api/network/wallet/adjust', verifyAdminOrSuperAdmin, async (req, res) => {
     try {
       const { customerId, userId, walletType, type, amount, description, referenceId } = req.body || {};
-      const statePayload = await defaultBinaryTreeStore.getState();
+      const statePayload = await activeBinaryTreeStore.getState();
       const targetNode = findBinaryTreeNodeById(
         statePayload.treeState.nodes,
         String(customerId || userId || ''),
@@ -3869,7 +4151,7 @@ Instructions:
         return res.status(400).json({ success: false, message: 'customerId অথবা userId আবশ্যক।' });
       }
 
-      const txRes = await defaultCustomerLedgerStore.recordWalletTransaction({
+      const txRes = await activeCustomerLedgerStore.recordWalletTransaction({
         userId: resolvedUserId || resolvedCustomerId,
         customerId: resolvedCustomerId,
         walletType: walletType || 'main',
@@ -3884,7 +4166,7 @@ Instructions:
         return res.status(txRes.statusCode).json(txRes);
       }
 
-      const summary = await defaultCustomerLedgerStore.getCustomerDashboardSummary({
+      const summary = await activeCustomerLedgerStore.getCustomerDashboardSummary({
         targetCustomerId: resolvedCustomerId || resolvedUserId,
         nodes: statePayload.treeState.nodes,
         mappings: statePayload.treeState.idMigrationMappings
@@ -3905,7 +4187,7 @@ Instructions:
   app.post('/api/network/token/adjust', verifyAdminOrSuperAdmin, async (req, res) => {
     try {
       const { customerId, userId, type, amount, source, description, referenceId } = req.body || {};
-      const statePayload = await defaultBinaryTreeStore.getState();
+      const statePayload = await activeBinaryTreeStore.getState();
       const targetNode = findBinaryTreeNodeById(
         statePayload.treeState.nodes,
         String(customerId || userId || ''),
@@ -3917,7 +4199,7 @@ Instructions:
         return res.status(400).json({ success: false, message: 'customerId অথবা userId আবশ্যক।' });
       }
 
-      const txRes = await defaultCustomerLedgerStore.recordTokenTransaction({
+      const txRes = await activeCustomerLedgerStore.recordTokenTransaction({
         userId: resolvedUserId || resolvedCustomerId,
         customerId: resolvedCustomerId,
         type: type === 'debit' ? 'debit' : 'credit',
@@ -3930,7 +4212,7 @@ Instructions:
         return res.status(txRes.statusCode).json(txRes);
       }
 
-      const summary = await defaultCustomerLedgerStore.getCustomerDashboardSummary({
+      const summary = await activeCustomerLedgerStore.getCustomerDashboardSummary({
         targetCustomerId: resolvedCustomerId || resolvedUserId,
         nodes: statePayload.treeState.nodes,
         mappings: statePayload.treeState.idMigrationMappings
@@ -3950,7 +4232,7 @@ Instructions:
 
   app.get('/api/network/migration-report', verifyAdminOrSuperAdmin, async (_req, res) => {
     try {
-      const status = await defaultBinaryTreeStore.getMigrationAndEmailStatus();
+      const status = await activeBinaryTreeStore.getMigrationAndEmailStatus();
       return res.json({
         success: true,
         ...status
@@ -3962,7 +4244,7 @@ Instructions:
 
   app.post('/api/network/migration/rollback', verifySuperAdminOnly, async (_req, res) => {
     try {
-      const result = await defaultBinaryTreeStore.rollbackMigrationFromBackup();
+      const result = await activeBinaryTreeStore.rollbackMigrationFromBackup();
       return res.status(result.statusCode).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Migration rollback failed' });
@@ -3971,7 +4253,7 @@ Instructions:
 
   app.get('/api/network/email-logs', verifyAdminOrSuperAdmin, async (_req, res) => {
     try {
-      const status = await defaultBinaryTreeStore.getMigrationAndEmailStatus();
+      const status = await activeBinaryTreeStore.getMigrationAndEmailStatus();
       return res.json({
         success: true,
         emailDeliveryLogs: status.emailDeliveryLogs
@@ -3986,7 +4268,7 @@ Instructions:
       const appOrigin =
         process.env.APP_URL ||
         `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
-      const result = await defaultBinaryTreeStore.retryPendingEmails(appOrigin);
+      const result = await activeBinaryTreeStore.retryPendingEmails(appOrigin);
       return res.json({
         success: true,
         ...result
@@ -3996,9 +4278,43 @@ Instructions:
     }
   });
 
-  app.post('/api/network/blank-slot/register', async (req, res) => {
+  app.post('/api/network/blank-slot/register', requireAuthenticatedSession, async (req, res) => {
     try {
-      const result = await defaultBinaryTreeStore.registerBlankSlot(req.body || {});
+      const caller = (req as any).authUser as UserProfile;
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
+      const isAdmin =
+        callerRoles.includes('super_admin') ||
+        callerRoles.includes('divisional_admin') ||
+        callerRoles.includes('district_admin') ||
+        caller.id === FIXED_SUPER_ADMIN_ID;
+
+      const body = req.body || {};
+      if (!isAdmin) {
+        const callerCompanyId = caller.binaryCompanyId || caller.customerId || '';
+        const targetParentId = String(body.parentId || body.sponsorId || '').trim();
+        if (!targetParentId || !callerCompanyId) {
+          return res.status(403).json({
+            success: false,
+            statusCode: 403,
+            message: '403 Forbidden: নিজের বাইনারি সাবট্রি ছাড়া অন্য কারো ব্ল্যাংক স্লট ব্যবহার করা যাবে না।'
+          });
+        }
+        const subtreeCheck = await activeBinaryTreeStore.getIsolatedSubtree({
+          targetCompanyId: targetParentId,
+          requestorRole: caller.primaryRole,
+          requestorUserId: caller.id,
+          requestorCompanyId: callerCompanyId
+        });
+        if (!subtreeCheck.success) {
+          return res.status(403).json({
+            success: false,
+            statusCode: 403,
+            message: '403 Forbidden: আপনি শুধুমাত্র আপনার নিজের বাইনারি সাবট্রির অধীনে ব্ল্যাংক স্লট নিবন্ধন করতে পারবেন।'
+          });
+        }
+      }
+
+      const result = await activeBinaryTreeStore.registerBlankSlot(body);
       return res.status(result.statusCode || (result.success ? 200 : 400)).json(result);
     } catch (err: any) {
       return res.status(500).json({
@@ -4009,27 +4325,27 @@ Instructions:
     }
   });
 
-  app.post('/api/network/matching/execute', async (req, res) => {
+  app.post('/api/network/matching/execute', verifyAdminOrSuperAdmin, async (req, res) => {
     try {
-      const result = await defaultBinaryTreeStore.executeMemberMatching(req.body || {});
+      const result = await activeBinaryTreeStore.executeMemberMatching(req.body || {});
       return res.status(result.statusCode || 200).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Matching execution failed' });
     }
   });
 
-  app.post('/api/network/matching/batch', async (req, res) => {
+  app.post('/api/network/matching/batch', verifySuperAdminOnly, async (req, res) => {
     try {
-      const result = await defaultBinaryTreeStore.executeBatchMatching(req.body || {});
+      const result = await activeBinaryTreeStore.executeBatchMatching(req.body || {});
       return res.status(result.statusCode || 200).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Batch matching failed' });
     }
   });
 
-  app.post('/api/network/carry-forward/adjust', async (req, res) => {
+  app.post('/api/network/carry-forward/adjust', verifySuperAdminOnly, async (req, res) => {
     try {
-      const result = await defaultBinaryTreeStore.adjustCarryForward(req.body || {});
+      const result = await activeBinaryTreeStore.adjustCarryForward(req.body || {});
       return res.status(result.statusCode || 200).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Carry forward adjustment failed' });
@@ -4038,27 +4354,27 @@ Instructions:
 
   app.post('/api/network/placement/reassign', verifySuperAdminOnly, async (req, res) => {
     try {
-      const result = await defaultBinaryTreeStore.reassignPlacement(req.body || {});
+      const result = await activeBinaryTreeStore.reassignPlacement(req.body || {});
       return res.status(result.statusCode || 200).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Placement reassignment failed' });
     }
   });
 
-  app.post('/api/network/tree/sync', async (req, res) => {
+  app.post('/api/network/tree/sync', verifySuperAdminOnly, async (req, res) => {
     try {
       const { nodes, matchingHistory } = req.body || {};
       if (!Array.isArray(nodes)) {
         return res.status(400).json({ success: false, message: 'nodes array is required' });
       }
-      const data = await defaultBinaryTreeStore.syncSnapshotIfNewer(nodes, matchingHistory);
+      const data = await activeBinaryTreeStore.syncSnapshotIfNewer(nodes, matchingHistory);
       return res.json({ success: true, data });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Tree sync failed' });
     }
   });
 
-  app.delete('/api/network/blank-slot/:id', (req, res) => {
+  app.delete('/api/network/blank-slot/:id', verifyAdminOrSuperAdmin, (req, res) => {
     return res.status(403).json({
       success: false,
       statusCode: 403,
@@ -4073,7 +4389,7 @@ Instructions:
    */
   app.get('/api/company-settings', async (_req, res) => {
     try {
-      const settings = await defaultCompanySettingsStore.getSettings();
+      const settings = await activeCompanySettingsStore.getSettings();
       cachedCompanyPhone = (settings.officialPhone || '').trim();
       return res.json({ success: true, settings });
     } catch (err: any) {
@@ -4083,9 +4399,10 @@ Instructions:
 
   app.put('/api/super-admin/company-settings', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
-      const result = await defaultCompanySettingsStore.updateSettings({
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
+      const result = await activeCompanySettingsStore.updateSettings({
         updates: req.body || {},
         actorId,
         actorName
@@ -4130,8 +4447,9 @@ Instructions:
 
   app.post('/api/super-admin/riders', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const result = await serverStaffAccountsAuthStore.createAccount({
         ...(req.body || {}),
         roleGroup: 'rider',
@@ -4146,8 +4464,9 @@ Instructions:
 
   app.patch('/api/super-admin/riders/:id', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const result = await serverStaffAccountsAuthStore.updateCredentials({
         ...(req.body || {}),
         roleGroup: 'rider',
@@ -4163,8 +4482,9 @@ Instructions:
 
   app.post('/api/super-admin/riders/:id/reset-password', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const result = await serverStaffAccountsAuthStore.resetPassword({
         roleGroup: 'rider',
         accountId: req.params.id,
@@ -4174,6 +4494,12 @@ Instructions:
         actorId,
         actorName
       });
+      if (result.success) {
+        await sessionStore.revokeUserSessions(req.params.id, 'rider_password_reset');
+        if (result.account?.id && result.account.id !== req.params.id) {
+          await sessionStore.revokeUserSessions(result.account.id, 'rider_password_reset');
+        }
+      }
       return res.status(result.statusCode).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed to reset rider password' });
@@ -4182,16 +4508,24 @@ Instructions:
 
   app.patch('/api/super-admin/riders/:id/status', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
+      const nextStatus = req.body?.accountStatus === 'active' ? 'active' : 'suspended';
       const result = await serverStaffAccountsAuthStore.toggleStatus({
         roleGroup: 'rider',
         accountId: req.params.id,
-        accountStatus: req.body?.accountStatus === 'active' ? 'active' : 'suspended',
+        accountStatus: nextStatus,
         reason: req.body?.reason ? String(req.body.reason) : undefined,
         actorId,
         actorName
       });
+      if (result.success && nextStatus !== 'active') {
+        await sessionStore.revokeUserSessions(req.params.id, 'rider_suspended');
+        if (result.account?.id && result.account.id !== req.params.id) {
+          await sessionStore.revokeUserSessions(result.account.id, 'rider_suspended');
+        }
+      }
       return res.status(result.statusCode).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed to change rider account status' });
@@ -4214,8 +4548,9 @@ Instructions:
 
   app.post('/api/super-admin/dealers', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const result = await serverStaffAccountsAuthStore.createAccount({
         ...(req.body || {}),
         roleGroup: 'dealer',
@@ -4230,8 +4565,9 @@ Instructions:
 
   app.patch('/api/super-admin/dealers/:id', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const result = await serverStaffAccountsAuthStore.updateCredentials({
         ...(req.body || {}),
         roleGroup: 'dealer',
@@ -4247,8 +4583,9 @@ Instructions:
 
   app.post('/api/super-admin/dealers/:id/reset-password', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
       const result = await serverStaffAccountsAuthStore.resetPassword({
         roleGroup: 'dealer',
         accountId: req.params.id,
@@ -4258,6 +4595,12 @@ Instructions:
         actorId,
         actorName
       });
+      if (result.success) {
+        await sessionStore.revokeUserSessions(req.params.id, 'dealer_password_reset');
+        if (result.account?.id && result.account.id !== req.params.id) {
+          await sessionStore.revokeUserSessions(result.account.id, 'dealer_password_reset');
+        }
+      }
       return res.status(result.statusCode).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed to reset dealer password' });
@@ -4266,16 +4609,24 @@ Instructions:
 
   app.patch('/api/super-admin/dealers/:id/status', verifySuperAdminOnly, async (req, res) => {
     try {
-      const actorId = (req.headers['x-user-id'] || FIXED_SUPER_ADMIN_ID).toString();
-      const actorName = decodeHeaderActorName(req.headers['x-user-name'], 'Mirza Khatib Uddin');
+      const actorUser = (req as any).authUser as UserProfile;
+      const actorId = actorUser.id;
+      const actorName = actorUser.fullName || 'Mirza Khatib Uddin';
+      const nextStatus = req.body?.accountStatus === 'active' ? 'active' : 'suspended';
       const result = await serverStaffAccountsAuthStore.toggleStatus({
         roleGroup: 'dealer',
         accountId: req.params.id,
-        accountStatus: req.body?.accountStatus === 'active' ? 'active' : 'suspended',
+        accountStatus: nextStatus,
         reason: req.body?.reason ? String(req.body.reason) : undefined,
         actorId,
         actorName
       });
+      if (result.success && nextStatus !== 'active') {
+        await sessionStore.revokeUserSessions(req.params.id, 'dealer_suspended');
+        if (result.account?.id && result.account.id !== req.params.id) {
+          await sessionStore.revokeUserSessions(result.account.id, 'dealer_suspended');
+        }
+      }
       return res.status(result.statusCode).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed to change dealer account status' });
@@ -4299,7 +4650,7 @@ Instructions:
    */
   app.get('/api/auth/company-accounts', verifyAdminOrSuperAdmin, async (_req, res) => {
     try {
-      const accounts = await defaultCompanyAccountsAuthStore.listAccountsSanitized();
+      const accounts = await activeCompanyAccountsAuthStore.listAccountsSanitized();
       return res.json({ success: true, accounts, total: accounts.length });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed to load company accounts' });
@@ -4312,13 +4663,21 @@ Instructions:
       const cleanId = String(identifier || '');
       const cleanPw = String(password || '');
 
-      const companyRes = await defaultCompanyAccountsAuthStore.authenticate(cleanId, cleanPw);
+      const companyRes = await activeCompanyAccountsAuthStore.authenticate(cleanId, cleanPw);
       if (companyRes.matchedAccountRecord) {
         if (companyRes.authenticated && companyRes.account) {
           const enriched = await resolveUnifiedUserProfile(companyRes.account.userId || companyRes.account.companyId);
+          const finalAccount = enriched
+            ? {
+                ...enriched.user,
+                mustChangePassword: companyRes.mustChangePassword ?? enriched.user.mustChangePassword
+              }
+            : companyAccountToUserProfile(companyRes.account);
+          const session = await issueAuthenticatedSessionResponse(req, res, finalAccount);
           return res.status(companyRes.statusCode).json({
             ...companyRes,
-            account: enriched ? { ...enriched.user, mustChangePassword: companyRes.mustChangePassword ?? enriched.user.mustChangePassword } : companyRes.account
+            account: finalAccount,
+            session
           });
         }
         return res.status(companyRes.statusCode).json(companyRes);
@@ -4329,33 +4688,44 @@ Instructions:
       if (staffRes.matchedAccountRecord) {
         if (staffRes.authenticated && staffRes.account) {
           const enriched = await resolveUnifiedUserProfile(staffRes.account.id);
+          const finalAccount = enriched
+            ? {
+                ...enriched.user,
+                mustChangePassword: staffRes.mustChangePassword ?? enriched.user.mustChangePassword
+              }
+            : staffAccountToUserProfile(staffRes.account);
+          const session = await issueAuthenticatedSessionResponse(req, res, finalAccount);
           return res.status(staffRes.statusCode).json({
             ...staffRes,
-            account: enriched ? { ...enriched.user, mustChangePassword: staffRes.mustChangePassword ?? enriched.user.mustChangePassword } : staffRes.account
+            account: finalAccount,
+            session
           });
         }
         return res.status(staffRes.statusCode).json(staffRes);
       }
 
       // Check persisted customer accounts (registered via Customer Registration / Binary Tree)
-      const custRes = await defaultCustomerLedgerStore.authenticateCustomer(cleanId, cleanPw);
+      const custRes = await activeCustomerLedgerStore.authenticateCustomer(cleanId, cleanPw);
       if (custRes.matchedAccountRecord && custRes.authenticated && custRes.account) {
         const [treePayload, enriched] = await Promise.all([
-          defaultBinaryTreeStore.getState(),
+          activeBinaryTreeStore.getState(),
           resolveUnifiedUserProfile(custRes.account.userId || custRes.account.customerId)
         ]);
-        const summary = await defaultCustomerLedgerStore.getCustomerDashboardSummary({
+        const summary = await activeCustomerLedgerStore.getCustomerDashboardSummary({
           targetCustomerId: custRes.account.customerId,
           nodes: treePayload.treeState.nodes,
           mappings: treePayload.treeState.idMigrationMappings
         });
+        const finalAccount = {
+          ...(enriched ? enriched.user : customerAccountToUserProfile(custRes.account)),
+          tomokTokenBalance: summary?.tokenSummary.balance ?? 0
+        };
+        const session = await issueAuthenticatedSessionResponse(req, res, finalAccount);
         return res.status(200).json({
           ...custRes,
-          account: {
-            ...(enriched ? enriched.user : custRes.account),
-            tomokTokenBalance: summary?.tokenSummary.balance ?? 0
-          },
-          summary
+          account: finalAccount,
+          summary,
+          session
         });
       }
       if (custRes.matchedAccountRecord) {
@@ -4367,15 +4737,18 @@ Instructions:
       if (genRes.matchedAccountRecord) {
         if (genRes.authenticated && genRes.account) {
           const enriched = await resolveUnifiedUserProfile(genRes.account.id);
+          const finalAccount = enriched
+            ? {
+                ...enriched.user,
+                mustChangePassword:
+                  genRes.account.mustChangePassword ?? enriched.user.mustChangePassword
+              }
+            : sanitizeOutgoingProfile(genRes.account);
+          const session = await issueAuthenticatedSessionResponse(req, res, finalAccount);
           return res.status(genRes.statusCode).json({
             ...genRes,
-            account: enriched
-              ? {
-                  ...enriched.user,
-                  mustChangePassword:
-                    genRes.account.mustChangePassword ?? enriched.user.mustChangePassword
-                }
-              : genRes.account
+            account: finalAccount,
+            session
           });
         }
         return res.status(genRes.statusCode).json(genRes);
@@ -4428,16 +4801,18 @@ Instructions:
             message: 'আপনার অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় বা সাসপেন্ড রয়েছে।'
           });
         }
+        const session = await issueAuthenticatedSessionResponse(req, res, matched);
         return res.status(200).json({
           matchedAccountRecord: true,
           authenticated: true,
           message: 'মোবাইল ওটিপি লগইন সফল হয়েছে।',
-          account: matched
+          account: matched,
+          session
         });
       }
 
       // Also check binary-only tree nodes
-      const treePayload = await defaultBinaryTreeStore.getState();
+      const treePayload = await activeBinaryTreeStore.getState();
       const binNode = treePayload.treeState.nodes.find(
         (n) =>
           n.nodeStatus !== 'blank' &&
@@ -4447,11 +4822,20 @@ Instructions:
       if (binNode) {
         const resolved = await resolveUnifiedUserProfile(binNode.id);
         if (resolved) {
+          if (resolved.user.accountStatus && resolved.user.accountStatus !== 'active') {
+            return res.status(403).json({
+              matchedAccountRecord: true,
+              authenticated: false,
+              message: 'আপনার অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় বা সাসপেন্ড রয়েছে।'
+            });
+          }
+          const session = await issueAuthenticatedSessionResponse(req, res, resolved.user);
           return res.status(200).json({
             matchedAccountRecord: true,
             authenticated: true,
             message: 'মোবাইল ওটিপি লগইন সফল হয়েছে।',
-            account: resolved.user
+            account: resolved.user,
+            session
           });
         }
       }
@@ -4470,19 +4854,52 @@ Instructions:
     }
   });
 
-  app.post('/api/auth/change-password', async (req, res) => {
+  app.post('/api/auth/change-password', requireAuthenticatedSession, async (req, res) => {
     try {
+      const caller = (req as any).authUser as UserProfile;
       const { identifierOrUserId, currentPassword, newPassword } = req.body || {};
-      const cleanId = String(identifierOrUserId || '').trim();
+      const cleanId = String(identifierOrUserId || caller.id).trim();
       const curPw = String(currentPassword || '');
       const newPw = String(newPassword || '');
 
-      const companyResult = await defaultCompanyAccountsAuthStore.changePassword({
+      const callerRoles = normalizeRoleList(caller.roles, caller.primaryRole);
+      const isSuperAdmin =
+        callerRoles.includes('super_admin') || caller.id === FIXED_SUPER_ADMIN_ID;
+
+      const resolvedTarget = await resolveUnifiedUserProfile(cleanId);
+      const isSelf = resolvedTarget
+        ? hasOverlappingIdentityKey(resolvedTarget.user, caller)
+        : buildUserIdentityKeys(caller).has(cleanId.toLowerCase());
+
+      if (!isSelf && !isSuperAdmin) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden Access',
+          message: '403 Forbidden: আপনি অন্য কোনো ব্যবহারকারীর পাসওয়ার্ড পরিবর্তন করতে পারবেন না।'
+        });
+      }
+
+      const targetLookupId = resolvedTarget?.user.id || cleanId;
+      const finishSuccess = async (resultPayload: any) => {
+        await sessionStore.revokeUserSessions(targetLookupId, 'password_changed');
+        if (isSelf) {
+          const session = await issueAuthenticatedSessionResponse(
+            req,
+            res,
+            resolvedTarget?.user || caller
+          );
+          return res.status(resultPayload.statusCode).json({ ...resultPayload, session });
+        }
+        return res.status(resultPayload.statusCode).json(resultPayload);
+      };
+
+      const companyResult = await activeCompanyAccountsAuthStore.changePassword({
         identifierOrUserId: cleanId,
         currentPassword: curPw,
         newPassword: newPw
       });
       if (companyResult.statusCode !== 404) {
+        if (companyResult.success) return await finishSuccess(companyResult);
         return res.status(companyResult.statusCode).json(companyResult);
       }
 
@@ -4492,15 +4909,17 @@ Instructions:
         newPassword: newPw
       });
       if (staffResult.statusCode !== 404) {
+        if (staffResult.success) return await finishSuccess(staffResult);
         return res.status(staffResult.statusCode).json(staffResult);
       }
 
-      const custResult = await defaultCustomerLedgerStore.changeOwnPassword({
+      const custResult = await activeCustomerLedgerStore.changeOwnPassword({
         identifierOrUserId: cleanId,
         currentPassword: curPw,
         newPassword: newPw
       });
       if (custResult.statusCode !== 404) {
+        if (custResult.success) return await finishSuccess(custResult);
         return res.status(custResult.statusCode).json(custResult);
       }
 
@@ -4509,6 +4928,7 @@ Instructions:
         currentPassword: curPw,
         newPassword: newPw
       });
+      if (genResult.success) return await finishSuccess(genResult);
       return res.status(genResult.statusCode).json(genResult);
     } catch (err: any) {
       return res.status(500).json({
@@ -4525,7 +4945,7 @@ Instructions:
   app.post('/api/auth/request-credential-setup', async (req, res) => {
     try {
       const { trackingNumber, applicationId, mobileNumber, otp } = req.body || {};
-      const result = await defaultRoleApplicationsStore.issueCredentialSetupToken({
+      const result = await activeRoleApplicationsStore.issueCredentialSetupToken({
         trackingNumberOrApplicationId: String(trackingNumber || applicationId || '').trim(),
         mobileNumber: String(mobileNumber || '').trim(),
         otp: String(otp || '').trim()
@@ -4550,7 +4970,7 @@ Instructions:
         });
       }
 
-      const tokenRes = await defaultRoleApplicationsStore.verifyAndConsumeSetupToken({
+      const tokenRes = await activeRoleApplicationsStore.verifyAndConsumeSetupToken({
         setupToken: String(setupToken || '').trim()
       });
       if (!tokenRes.success || !tokenRes.userId) {
@@ -4562,25 +4982,30 @@ Instructions:
         return res.status(404).json({ success: false, message: 'অনুমোদিত অ্যাকাউন্ট খুঁজে পাওয়া যায়নি।' });
       }
 
+      let setupResult: { success: boolean; statusCode: number; message: string; [key: string]: any };
       if (resolved.store === 'staff') {
-        const staffSet = await serverStaffAccountsAuthStore.completeCredentialSetupPassword({
+        setupResult = await serverStaffAccountsAuthStore.completeCredentialSetupPassword({
           targetId: resolved.user.id,
           newPassword: pw
         });
-        return res.status(staffSet.statusCode).json(staffSet);
-      }
-      if (resolved.store === 'customer') {
-        const custSet = await defaultCustomerLedgerStore.completeCredentialSetupPassword({
+      } else if (resolved.store === 'customer') {
+        setupResult = await activeCustomerLedgerStore.completeCredentialSetupPassword({
           targetId: resolved.user.id,
           newPassword: pw
         });
-        return res.status(custSet.statusCode).json(custSet);
+      } else {
+        setupResult = await serverGeneralUsersProfileStore.completeCredentialSetupPassword({
+          targetId: resolved.user.id,
+          newPassword: pw
+        });
       }
-      const genSet = await serverGeneralUsersProfileStore.completeCredentialSetupPassword({
-        targetId: resolved.user.id,
-        newPassword: pw
-      });
-      return res.status(genSet.statusCode).json(genSet);
+
+      if (setupResult.success) {
+        await sessionStore.revokeUserSessions(resolved.user.id, 'password_setup_completed');
+        const session = await issueAuthenticatedSessionResponse(req, res, resolved.user);
+        return res.status(setupResult.statusCode).json({ ...setupResult, session });
+      }
+      return res.status(setupResult.statusCode).json(setupResult);
     } catch (err: any) {
       return res.status(500).json({
         success: false,
@@ -4718,10 +5143,10 @@ Instructions:
 
         const [allUsers, treePayload, approvals, governanceLogs, govState] = await Promise.all([
           listAllSanitizedUnifiedUsers(),
-          defaultBinaryTreeStore.getState(),
-          defaultDepartmentGovernanceStore.listExecutiveApprovals('all'),
-          defaultDepartmentGovernanceStore.listGovernanceAuditLogs(60),
-          defaultDepartmentGovernanceStore.getState()
+          activeBinaryTreeStore.getState(),
+          activeDepartmentGovernanceStore.listExecutiveApprovals('all'),
+          activeDepartmentGovernanceStore.listGovernanceAuditLogs(60),
+          activeDepartmentGovernanceStore.getState()
         ]);
 
         const roleWiseCounts = {} as Record<(typeof APPROVED_ROLES)[number], number>;
@@ -4855,7 +5280,7 @@ Instructions:
           statusParam === 'pending' || statusParam === 'approved' || statusParam === 'rejected'
             ? statusParam
             : 'all';
-        const approvals = await defaultDepartmentGovernanceStore.listExecutiveApprovals(statusFilter);
+        const approvals = await activeDepartmentGovernanceStore.listExecutiveApprovals(statusFilter);
         return res.json({
           success: true,
           approvals,
@@ -4887,7 +5312,7 @@ Instructions:
           });
         }
 
-        const result = await defaultDepartmentGovernanceStore.decideExecutiveApproval({
+        const result = await activeDepartmentGovernanceStore.decideExecutiveApproval({
           approvalId,
           decision,
           reason,
@@ -4909,14 +5334,14 @@ Instructions:
   );
 
   // Vite Middleware for Development (Dynamic import to avoid bundling Vite in production)
-  if (process.env.NODE_ENV !== 'production') {
+  if (!options.skipViteMiddleware && process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa'
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!options.disableStaticDist && process.env.NODE_ENV === 'production') {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
@@ -4932,9 +5357,20 @@ Instructions:
     }
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Enterprise Server running on http://0.0.0.0:${PORT}`);
-  });
+  return {
+    app,
+    sessionStore,
+    stores: {
+      binaryTreeStore: activeBinaryTreeStore,
+      companyAccountsAuthStore: activeCompanyAccountsAuthStore,
+      customerLedgerStore: activeCustomerLedgerStore,
+      companySettingsStore: activeCompanySettingsStore,
+      departmentGovernanceStore: activeDepartmentGovernanceStore,
+      roleApplicationsStore: activeRoleApplicationsStore,
+      generalUsersProfileStore: serverGeneralUsersProfileStore,
+      staffAccountsAuthStore: serverStaffAccountsAuthStore
+    }
+  };
 }
 
 /**
@@ -5114,7 +5550,25 @@ function generateFallbackChatReply(message: string, userRole: string, customerNa
   return `আসসালামু আলাইকুম! APON BAZAR (আপন বাজার) ২৪/৭ AI গ্রাহক সেবায় স্বাগতম। আমি কীভাবে আপনাকে কেনাকাটা বা অর্ডার সংক্রান্ত তথ্যে সহায়তা করতে পারি?`;
 }
 
-startServer().catch((err) => {
-  console.error('[Fatal Server Startup Error]:', err);
-  process.exit(1);
-});
+export async function startServer(port = Number(process.env.PORT) || 3000) {
+  const { app, sessionStore, stores } = await createAponBazarApp();
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`Enterprise Server running on http://0.0.0.0:${port}`);
+  });
+  return { server, app, sessionStore, stores };
+}
+
+const isDirectExecution = (() => {
+  if (process.env.APON_SKIP_SERVER_LISTEN === '1') return false;
+  const entry = process.argv[1] || '';
+  if (!entry) return false;
+  const base = path.basename(entry);
+  return base === 'server.ts' || base === 'server.js' || base === 'server.mjs' || base === 'server.cjs';
+})();
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    console.error('[Fatal Server Startup Error]:', err);
+    process.exit(1);
+  });
+}

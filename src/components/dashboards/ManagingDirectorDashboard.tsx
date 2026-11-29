@@ -35,7 +35,8 @@ import { useAuth } from '../../context/AuthContext';
 import { useECommerce } from '../../context/ECommerceContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { SEVEN_DEPARTMENTS } from '../../lib/departments';
-import { canAccessExecutiveOverview, isRoleAuthorized, normalizeUserRole } from '../../lib/rbac';
+import { apiFetch } from '../../lib/apiClient';
+import { canAccessExecutiveOverview, isRoleAuthorized } from '../../lib/rbac';
 import type {
   DepartmentCode,
   ExecutiveApprovalRequest,
@@ -82,12 +83,7 @@ export const ManagingDirectorDashboard: React.FC = () => {
     setLoadingOverview(true);
     setOverviewError(null);
     try {
-      const res = await fetch('/api/md/executive-overview', {
-        headers: {
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'managing_director')
-        }
-      });
+      const res = await apiFetch('/api/md/executive-overview');
       const payload = await res.json();
       if (!res.ok || !payload?.success || !payload?.overview) {
         setOverviewError(
@@ -109,7 +105,7 @@ export const ManagingDirectorDashboard: React.FC = () => {
     } finally {
       setLoadingOverview(false);
     }
-  }, [currentUser?.id, currentUser?.primaryRole, activeRole, isAuthorizedMd, language]);
+  }, [currentUser?.id, isAuthorizedMd, language]);
 
   useEffect(() => {
     void loadExecutiveOverview();
@@ -213,12 +209,10 @@ export const ManagingDirectorDashboard: React.FC = () => {
     setDecidingId(approvalId);
     setApprovalFeedback(null);
     try {
-      const res = await fetch(`/api/md/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      const res = await apiFetch(`/api/md/approvals/${encodeURIComponent(approvalId)}/decision`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser.id,
-          'x-user-role': normalizeUserRole(currentUser.primaryRole || activeRole || 'managing_director')
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           decision,

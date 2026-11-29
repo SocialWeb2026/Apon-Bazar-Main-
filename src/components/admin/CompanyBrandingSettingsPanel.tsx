@@ -6,6 +6,7 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
+import { apiFetch } from '../../lib/apiClient';
 import { CredentialAuditLogRecord } from '../../types';
 import {
   Building2,
@@ -113,13 +114,7 @@ export const CompanyBrandingSettingsPanel: React.FC = () => {
     await refreshCompanySettings();
     setLoadingAudit(true);
     try {
-      const resp = await fetch('/api/super-admin/credential-audit-logs?limit=25', {
-        headers: {
-          'x-user-role': currentUser?.primaryRole || activeRole || '',
-          'x-user-id': currentUser?.id || '',
-          'x-user-name': encodeURIComponent(currentUser?.fullName || '')
-        }
-      });
+      const resp = await apiFetch('/api/super-admin/credential-audit-logs?limit=25');
       if (resp.ok) {
         const data = await resp.json();
         const logs = Array.isArray(data?.logs) ? (data.logs as CredentialAuditLogRecord[]) : [];

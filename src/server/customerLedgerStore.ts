@@ -550,6 +550,13 @@ export function createCustomerLedgerStore(customStorePath?: string) {
         accountStatus?: PersistedCustomerAuthRecord['accountStatus'];
         roles?: UserRole[];
         primaryRole?: UserRole;
+        aponUniqueId?: string;
+        departmentCode?: string;
+        appliedPosition?: string;
+        operationalDesignation?: string;
+        vehicleType?: string;
+        vehicleRegNumber?: string;
+        drivingLicenseNumber?: string;
       };
     }): Promise<{
       success: boolean;

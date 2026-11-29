@@ -183,7 +183,7 @@ export function verifyPasswordSync(
   inputPassword?: string,
   storedPasswordOrHash?: string
 ): boolean {
-  if (!storedPasswordOrHash) return true;
+  if (!storedPasswordOrHash) return false;
   if (!inputPassword) return false;
 
   const cleanInput = inputPassword.trim();

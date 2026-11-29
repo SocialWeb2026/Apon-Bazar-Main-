@@ -8,6 +8,7 @@ import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
 import { Gender, ServiceAddress } from '../types';
 import { normalizeUserRole } from '../lib/rbac';
+import { apiFetch } from '../lib/apiClient';
 import {
   ActivationPackage,
   AIActivationPlacementResult,
@@ -801,15 +802,42 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
   }, [treeState, members]);
 
   const refreshBinaryTreeFromServer = async () => {
+    if (!isLoggedIn || !currentUser || currentUser.id === 'guest') {
+      return;
+    }
+    const normRole = normalizeUserRole(activeRole || currentUser.primaryRole || 'customer');
+    const isAdmin =
+      normRole === 'super_admin' || normRole === 'divisional_admin' || normRole === 'district_admin';
+
     try {
-      const resp = await fetch('/api/network/tree');
+      if (isAdmin) {
+        const resp = await apiFetch('/api/network/tree');
+        if (!resp.ok) return;
+        const json = await resp.json();
+        if (json?.success && json.treeState?.nodes?.length > 0) {
+          setTreeState(json.treeState);
+          if (Array.isArray(json.matchingHistory) && json.matchingHistory.length > 0) {
+            setMatchingHistory(json.matchingHistory);
+          }
+        }
+        return;
+      }
+
+      const memberId = (
+        currentUser.binaryCompanyId ||
+        currentUser.customerId ||
+        allTreeNodes.find((n) => n.nodeStatus !== 'blank' && n.userId === currentUser.id)?.id ||
+        ''
+      ).trim();
+      if (!memberId) return;
+
+      const resp = await apiFetch(`/api/network/tree/subtree/${encodeURIComponent(memberId)}`, {
+        cache: 'no-store'
+      });
       if (!resp.ok) return;
       const json = await resp.json();
-      if (json?.success && json.treeState?.nodes?.length > 0) {
-        setTreeState(json.treeState);
-        if (Array.isArray(json.matchingHistory) && json.matchingHistory.length > 0) {
-          setMatchingHistory(json.matchingHistory);
-        }
+      if (json?.success && Array.isArray(json.nodes) && json.nodes.length > 0) {
+        setMembers(json.nodes);
       }
     } catch (err) {
       console.warn('[BinaryTree] Using cached local tree state (server unreachable):', err);
@@ -835,14 +863,9 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
       '';
 
     try {
-      const resp = await fetch(`/api/network/tree/subtree/${encodeURIComponent(cleanId)}`, {
+      const resp = await apiFetch(`/api/network/tree/subtree/${encodeURIComponent(cleanId)}`, {
         method: 'GET',
-        cache: 'no-store',
-        headers: {
-          'x-user-role': effectiveRole,
-          'x-user-id': effectiveUserId,
-          'x-company-id': resolvedOwnerId
-        }
+        cache: 'no-store'
       });
       const json = (await resp.json()) as IsolatedSubtreeApiResponse;
       return {
@@ -910,10 +933,13 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     }
   };
 
-  // Hydrate authoritative tree state from Express persistent store on mount
+  // Hydrate authoritative tree state from Express persistent store when authenticated
   useEffect(() => {
-    refreshBinaryTreeFromServer();
-  }, []);
+    if (isLoggedIn && currentUser?.id && currentUser.id !== 'guest') {
+      void refreshBinaryTreeFromServer();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLoggedIn, currentUser?.id, activeRole]);
 
   // Immutable Matching Transaction History Storage
   const [matchingHistory, setMatchingHistory] = useState<MatchingRecord[]>(() => {
@@ -1175,14 +1201,8 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     setDashboardError(null);
 
     try {
-      const effectiveRole = (activeRole || currentUser.primaryRole || 'customer').toLowerCase();
-      const resp = await fetch(`/api/network/customer-dashboard/${encodeURIComponent(lookupId)}`, {
-        cache: 'no-store',
-        headers: {
-          'x-user-role': effectiveRole,
-          'x-user-id': currentUser.id || 'guest',
-          'x-company-id': ownCompanyMemberId || ''
-        }
+      const resp = await apiFetch(`/api/network/customer-dashboard/${encodeURIComponent(lookupId)}`, {
+        cache: 'no-store'
       });
 
       if (resp.status === 404) {
@@ -1248,14 +1268,10 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     }
 
     try {
-      const effectiveRole = (activeRole || currentUser.primaryRole || 'customer').toLowerCase();
-      const resp = await fetch('/api/network/activate-package', {
+      const resp = await apiFetch('/api/network/activate-package', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-role': effectiveRole,
-          'x-user-id': currentUser.id,
-          'x-company-id': targetCustomerId
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           customerId: targetCustomerId,
@@ -1739,7 +1755,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     };
 
     try {
-      const resp = await fetch('/api/network/blank-slot/register', {
+      const resp = await apiFetch('/api/network/blank-slot/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(enrichedParams)
@@ -1797,7 +1813,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
       return { found: false, message: 'রেফারেল আইডি (Referral ID) প্রদান করুন।' };
     }
     try {
-      const resp = await fetch(
+      const resp = await apiFetch(
         `/api/network/placement/preview?referralId=${encodeURIComponent(cleanRef)}`,
         { cache: 'no-store' }
       );
@@ -1836,7 +1852,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
       };
     }
     try {
-      const resp = await fetch(
+      const resp = await apiFetch(
         `/api/network/referral/validate?referralId=${encodeURIComponent(cleanRef)}`,
         { cache: 'no-store' }
       );
@@ -1874,7 +1890,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
       const params = new URLSearchParams();
       if (cleanParent) params.set('parentId', cleanParent);
       if (cleanQuery) params.set('q', cleanQuery);
-      const resp = await fetch(`/api/network/placement/inspect?${params.toString()}`, {
+      const resp = await apiFetch(`/api/network/placement/inspect?${params.toString()}`, {
         cache: 'no-store'
       });
       const data = await resp.json();
@@ -1934,15 +1950,10 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     placementPosition?: 'LEFT' | 'RIGHT' | 'left' | 'right';
     slotId?: string;
   }) => {
-    const effectiveRole = (activeRole || currentUser?.primaryRole || 'customer').toLowerCase();
-    const effectiveUserId = isLoggedIn ? (currentUser?.id || 'guest') : 'guest';
-    const resp = await fetch('/api/network/register-customer', {
+    const resp = await apiFetch('/api/network/register-customer', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-user-role': effectiveRole,
-        'x-user-id': effectiveUserId,
-        'x-company-id': ownCompanyMemberId || ''
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload)
     });
@@ -1957,41 +1968,27 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
   };
 
   const fetchMigrationAndEmailReport = async () => {
-    const effectiveRole = (activeRole || currentUser?.primaryRole || 'customer').toLowerCase();
-    const effectiveUserId = isLoggedIn ? (currentUser?.id || 'guest') : 'guest';
-    const resp = await fetch('/api/network/migration-report', {
-      cache: 'no-store',
-      headers: {
-        'x-user-role': effectiveRole,
-        'x-user-id': effectiveUserId
-      }
+    const resp = await apiFetch('/api/network/migration-report', {
+      cache: 'no-store'
     });
     return await resp.json();
   };
 
   const retryPendingEmails = async () => {
-    const effectiveRole = (activeRole || currentUser?.primaryRole || 'customer').toLowerCase();
-    const effectiveUserId = isLoggedIn ? (currentUser?.id || 'guest') : 'guest';
-    const resp = await fetch('/api/network/email-logs/retry', {
+    const resp = await apiFetch('/api/network/email-logs/retry', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-user-role': effectiveRole,
-        'x-user-id': effectiveUserId
+        'Content-Type': 'application/json'
       }
     });
     return await resp.json();
   };
 
   const rollbackMigration = async () => {
-    const effectiveRole = (activeRole || currentUser?.primaryRole || 'customer').toLowerCase();
-    const effectiveUserId = isLoggedIn ? (currentUser?.id || 'guest') : 'guest';
-    const resp = await fetch('/api/network/migration/rollback', {
+    const resp = await apiFetch('/api/network/migration/rollback', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-user-role': effectiveRole,
-        'x-user-id': effectiveUserId
+        'Content-Type': 'application/json'
       }
     });
     const data = await resp.json();
@@ -2141,7 +2138,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     setTreeState(atomicRes.state);
 
     // Persist asynchronously to server durable store
-    fetch('/api/network/blank-slot/register', {
+    apiFetch('/api/network/blank-slot/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(atomicParams)
@@ -2270,7 +2267,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     const res = executeAtomicBlankSlotRegistration(treeState, atomicParams);
     if (res.success && res.state) {
       setTreeState(res.state);
-      fetch('/api/network/blank-slot/register', {
+      apiFetch('/api/network/blank-slot/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(atomicParams)
@@ -2427,13 +2424,10 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
     setTransactions((prev) => [tx, ...prev]);
 
     // Sync withdrawal debit to server ledger store
-    fetch('/api/network/wallet/withdrawal', {
+    apiFetch('/api/network/wallet/withdrawal', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-user-role': (activeRole || currentUser.primaryRole || 'customer').toLowerCase(),
-        'x-user-id': currentUser.id,
-        'x-company-id': ownCompanyMemberId || ''
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({
         customerId: ownCompanyMemberId || currentUser.id,
@@ -2732,12 +2726,10 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
       return reconcileBinaryTreeState(nextNodes, prev.lastCompanySeq, nextAllocated, prev.version + 1);
     });
 
-    fetch('/api/network/placement/reassign', {
+    apiFetch('/api/network/placement/reassign', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-user-role': (activeRole || currentUser?.primaryRole || 'customer').toLowerCase(),
-        'x-user-id': currentUser?.id || 'guest'
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ targetMemberId, newBinaryParentId, newPosition, reason })
     })
@@ -2831,7 +2823,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
 
     setMatchingHistory((prev) => [record, ...prev]);
 
-    fetch('/api/network/matching/execute', {
+    apiFetch('/api/network/matching/execute', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ memberId: member.id, adminId, reason })
@@ -2923,7 +2915,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
 
     setMatchingHistory((prev) => [...newRecords, ...prev]);
 
-    fetch('/api/network/matching/batch', {
+    apiFetch('/api/network/matching/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ adminId, reason })
@@ -2977,7 +2969,7 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
       )
     );
 
-    fetch('/api/network/carry-forward/adjust', {
+    apiFetch('/api/network/carry-forward/adjust', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ memberId: member.id, leftNew, rightNew, reason, adminId })

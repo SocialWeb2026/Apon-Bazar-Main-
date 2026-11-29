@@ -1073,7 +1073,7 @@ export function createDepartmentGovernanceStore(
 
         if (changed) {
           appendAuditUnsafe(payload, {
-            actorId: FIXED_ROOT_SUPER_ADMIN_ID,
+            actorId: FIXED_SUPER_ADMIN_ID,
             actorName: 'System Rollback Guard',
             actorRole: 'super_admin',
             targetUserId: cleanId,

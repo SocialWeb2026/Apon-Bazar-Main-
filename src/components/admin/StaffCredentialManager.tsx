@@ -5,6 +5,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { apiFetch } from '../../lib/apiClient';
 import { ManagedStaffAccount, CredentialAuditLogRecord } from '../../types';
 import {
   getAllDeliveryZones,
@@ -167,12 +168,9 @@ export const StaffCredentialManager: React.FC<StaffCredentialManagerProps> = ({ 
 
   const authHeaders = useMemo(
     () => ({
-      'Content-Type': 'application/json',
-      'x-user-role': currentUser?.primaryRole || activeRole || '',
-      'x-user-id': currentUser?.id || '',
-      'x-user-name': encodeURIComponent(currentUser?.fullName || '')
+      'Content-Type': 'application/json'
     }),
-    [currentUser?.primaryRole, currentUser?.id, currentUser?.fullName, activeRole]
+    []
   );
 
   const loadData = async () => {
@@ -180,8 +178,8 @@ export const StaffCredentialManager: React.FC<StaffCredentialManagerProps> = ({ 
     setBannerError(null);
     try {
       const [accountsResp, logsResp] = await Promise.all([
-        fetch(apiBase, { headers: authHeaders }),
-        fetch('/api/super-admin/credential-audit-logs?limit=50', { headers: authHeaders })
+        apiFetch(apiBase),
+        apiFetch('/api/super-admin/credential-audit-logs?limit=50')
       ]);
 
       if (!accountsResp.ok) {
@@ -288,7 +286,7 @@ export const StaffCredentialManager: React.FC<StaffCredentialManagerProps> = ({ 
 
     setCreateSubmitting(true);
     try {
-      const resp = await fetch(apiBase, {
+      const resp = await apiFetch(apiBase, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -371,7 +369,7 @@ export const StaffCredentialManager: React.FC<StaffCredentialManagerProps> = ({ 
 
     setEditSubmitting(true);
     try {
-      const resp = await fetch(`${apiBase}/${encodeURIComponent(editTarget.id)}`, {
+      const resp = await apiFetch(`${apiBase}/${encodeURIComponent(editTarget.id)}`, {
         method: 'PATCH',
         headers: authHeaders,
         body: JSON.stringify({
@@ -444,7 +442,7 @@ export const StaffCredentialManager: React.FC<StaffCredentialManagerProps> = ({ 
 
     setResetSubmitting(true);
     try {
-      const resp = await fetch(`${apiBase}/${encodeURIComponent(resetTarget.id)}/reset-password`, {
+      const resp = await apiFetch(`${apiBase}/${encodeURIComponent(resetTarget.id)}/reset-password`, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -493,10 +491,11 @@ export const StaffCredentialManager: React.FC<StaffCredentialManagerProps> = ({ 
     const nextStatus = statusTarget.accountStatus === 'active' ? 'suspended' : 'active';
     setStatusSubmitting(true);
     try {
-      const resp = await fetch(`${apiBase}/${encodeURIComponent(statusTarget.id)}/status`, {
+      const resp = await apiFetch(`${apiBase}/${encodeURIComponent(statusTarget.id)}/status`, {
         method: 'PATCH',
         headers: authHeaders,
         body: JSON.stringify({
+          accountStatus: nextStatus,
           status: nextStatus,
           reason: statusReason.trim()
         })

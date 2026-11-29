@@ -38,6 +38,7 @@ import {
   normalizeApplicationRoleType,
   normalizeUserRole
 } from '../lib/rbac';
+import { apiFetch } from '../lib/apiClient';
 
 export interface PublicApplicationTrackingView {
   id: string;
@@ -252,20 +253,14 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
   }, []);
 
   const buildSuperAdminHeaders = useCallback((): Record<string, string> => {
-    const actorId = currentUser?.id || FIXED_SUPER_ADMIN_ID;
-    const actorRole = normalizeUserRole(currentUser?.primaryRole || 'super_admin');
-    const actorName = encodeURIComponent(currentUser?.fullName || 'Mirza Khatib Uddin');
     return {
-      'Content-Type': 'application/json',
-      'x-user-id': actorId,
-      'x-user-role': actorRole,
-      'x-user-name': actorName
+      'Content-Type': 'application/json'
     };
-  }, [currentUser?.id, currentUser?.primaryRole, currentUser?.fullName]);
+  }, []);
 
   const fetchVacancies = useCallback(async () => {
     try {
-      const res = await fetch('/api/applications/vacancies');
+      const res = await apiFetch('/api/applications/vacancies');
       if (!res.ok) return;
       const json = await res.json();
       if (json?.success && json?.data) {
@@ -286,10 +281,9 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
         return;
       }
 
-      const headers = buildSuperAdminHeaders();
       const [appsRes, logsRes] = await Promise.all([
-        fetch('/api/applications', { headers }),
-        fetch('/api/applications/audit-logs', { headers })
+        apiFetch('/api/applications'),
+        apiFetch('/api/applications/audit-logs')
       ]);
 
       if (appsRes.ok) {
@@ -309,7 +303,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
     } finally {
       setIsLoading(false);
     }
-  }, [fetchVacancies, isSuperAdminAuthorized, buildSuperAdminHeaders]);
+  }, [fetchVacancies, isSuperAdminAuthorized]);
 
   useEffect(() => {
     void refreshApplicationsData();
@@ -659,7 +653,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
     message: string;
   }> => {
     try {
-      const res = await fetch('/api/applications/submit', {
+      const res = await apiFetch('/api/applications/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
@@ -699,7 +693,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
       return { success: false, message: 'ট্র্যাকিং আইডি বা মোবাইল নম্বর প্রদান করুন।' };
     }
     try {
-      const res = await fetch(`/api/applications/track?query=${encodeURIComponent(clean)}`);
+      const res = await apiFetch(`/api/applications/track?query=${encodeURIComponent(clean)}`);
       const json = await res.json();
       if (!res.ok || !json?.success) {
         return {
@@ -741,7 +735,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
   const requestCredentialSetup = useCallback(
     async (params: { trackingNumber?: string; applicationId?: string; mobileNumber: string; otp: string }) => {
       try {
-        const res = await fetch('/api/auth/request-credential-setup', {
+        const res = await apiFetch('/api/auth/request-credential-setup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params)
@@ -762,7 +756,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
   const completePasswordSetup = useCallback(
     async (params: { setupToken: string; newPassword: string }) => {
       try {
-        const res = await fetch('/api/auth/complete-password-setup', {
+        const res = await apiFetch('/api/auth/complete-password-setup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params)
@@ -792,7 +786,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
       return { success: false, message: '403 Forbidden: শুধুমাত্র সুপার অ্যাডমিন আবেদন পরিচালনা ও অনুমোদন করতে পারেন।' };
     }
     try {
-      const res = await fetch(`/api/applications/${encodeURIComponent(applicationId)}/action`, {
+      const res = await apiFetch(`/api/applications/${encodeURIComponent(applicationId)}/action`, {
         method: 'POST',
         headers: buildSuperAdminHeaders(),
         body: JSON.stringify(payloadBody)
@@ -852,7 +846,7 @@ export const RoleApplicationProvider: React.FC<{ children: React.ReactNode }> = 
       return { success: false, message: '403 Forbidden: Only Super Admin can delete applications.' };
     }
     try {
-      const res = await fetch(`/api/applications/${encodeURIComponent(applicationId)}`, {
+      const res = await apiFetch(`/api/applications/${encodeURIComponent(applicationId)}`, {
         method: 'DELETE',
         headers: buildSuperAdminHeaders()
       });
