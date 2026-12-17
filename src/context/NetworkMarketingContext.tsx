@@ -3025,8 +3025,8 @@ export const NetworkMarketingProvider: React.FC<{ children: React.ReactNode }> =
   useEffect(() => {
     const handleOrderDelivered = (e: Event) => {
       const customEvent = e as CustomEvent;
-      const { userId, customerName, customerPhone, customerEmail } = customEvent.detail || {};
-      if (!userId) return;
+      const { userId, isGuestOrder, customerName, customerPhone, customerEmail } = customEvent.detail || {};
+      if (!userId || userId === 'guest' || isGuestOrder) return;
 
       const existingMember = members.find((m) => m.userId === userId || m.id === userId);
       if (existingMember && existingMember.active) return; // Already active member

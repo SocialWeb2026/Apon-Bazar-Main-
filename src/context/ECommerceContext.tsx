@@ -72,6 +72,11 @@ import {
   DEFAULT_SUPER_ADMIN_DELIVERY_CONFIG
 } from '../lib/deliveryWeightCalculator';
 import {
+  OrderCustomerInfoInput,
+  validateOrderCustomerInfo,
+  mergeOrderDeliveryAddress
+} from '../lib/orderCustomerValidation';
+import {
   resolveProductVatPricing,
   getStoredGlobalVatSettings,
   createOrderItemVatSnapshot,
@@ -175,7 +180,8 @@ interface ECommerceContextType {
       product: Product;
       selectedVariant?: ProductVariant;
       quantity: number;
-    }
+    },
+    customerInfo?: OrderCustomerInfoInput
   ) => Order | null;
   updateOrderStatus: (orderId: string, status: OrderStatus, customNotes?: string) => void;
   cancelOrder: (orderId: string, reason?: string) => void;
@@ -994,7 +1000,7 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     if (requiresConsent) {
       sendNotification(
-        target.userId || 'cust-1',
+        target.userId || 'guest',
         `অতিরিক্ত ডেলিভারি চার্জ সম্মতি প্রয়োজন #${orderId}`,
         `অপারেশন অফিসার আপনার অর্ডার #${orderId} এর জন্য অন্য জোন থেকে রাইডার (${riderName}) অনুমোদন করেছেন। অতিরিক্ত ডেলিভারি চার্জ: ৳${extraAmount} (মোট আউট-অব-জোন চার্জ: ৳${target.outOfZoneDeliveryRequest.outOfZoneCharge})। অনুগ্রহ করে অনুমোদন বা বাতিল করুন।`,
         'in_app',
@@ -1063,7 +1069,7 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     );
 
     sendNotification(
-      target.userId || 'cust-1',
+      target.userId || 'guest',
       `Out-of-Zone রাইডার অনুরোধ স্থগিত #${orderId}`,
       `অপারেশন অফিসার ভিন্ন জোনের রাইডার অনুমোদন করেননি (${reason || 'নিজস্ব জোনের রাইডার খোঁজা হচ্ছে'})। আপনার ডেলিভারি চার্জ অপরিবর্তিত রয়েছে।`,
       'in_app',
@@ -2676,8 +2682,34 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       product: Product;
       selectedVariant?: ProductVariant;
       quantity: number;
-    }
+    },
+    customerInfo?: OrderCustomerInfoInput
   ): Order | null => {
+    const customerValidation = validateOrderCustomerInfo(
+      customerInfo ?? {
+        customerName: currentUser?.fullName || '',
+        mobileNumber: currentUser?.mobileNumber || '',
+        deliveryAddress: shippingAddress.fullServiceAddress || shippingAddress.area || '',
+        email: currentUser?.email
+      }
+    );
+
+    if (!customerValidation.isValid || !customerValidation.sanitized) {
+      throw new Error(
+        customerValidation.firstError ||
+          'অনুগ্রহ করে গ্রাহকের নাম, সঠিক মোবাইল নম্বর এবং ডেলিভারি ঠিকানা প্রদান করুন।'
+      );
+    }
+
+    const validatedCustomer = customerValidation.sanitized;
+    const effectiveShippingAddress = mergeOrderDeliveryAddress(
+      shippingAddress,
+      validatedCustomer.deliveryAddress
+    );
+    const authenticatedUserId =
+      currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined;
+    const isGuestOrder = !authenticatedUserId;
+
     let items: OrderItem[] = [];
     let subtotal = 0;
     let mrpTotal = 0;
@@ -2781,7 +2813,7 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const discountAmount = Math.max(0, mrpTotal - subtotal);
 
     // 1. Identify Customer & Dealer Zones first (strict Zone ID parity with CheckoutModal)
-    const initialCustomerZone = getZoneByUpazila(shippingAddress.upazila, shippingAddress.district, shippingAddress.division);
+    const initialCustomerZone = getZoneByUpazila(effectiveShippingAddress.upazila, effectiveShippingAddress.district, effectiveShippingAddress.division);
     const firstItemProd = items[0]?.product || products.find((p) => p.id === items[0]?.productId);
     const sameZoneDealer = firstItemProd ? getProductZoneDealer(firstItemProd, initialCustomerZone.zone_id) : undefined;
     const primaryDealerZoneId = firstItemProd ? resolveProductPrimaryZoneId(firstItemProd) : undefined;
@@ -2800,10 +2832,10 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         selectedVariant: it.selectedVariant,
         quantity: it.quantity
       })),
-      shippingAddress,
+      effectiveShippingAddress,
       products,
       products,
-      shippingAddress.distanceKm,
+      effectiveShippingAddress.distanceKm,
       deliveryConfig,
       undefined,
       { pricingCategoryOverride: isSameCustomerDealerZone ? 'WITHIN_ZONE' : 'OUT_OF_ZONE' }
@@ -2811,7 +2843,7 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     // 2. Run Zone-Based Dealer, Stock, Same-Zone Rider & Out-of-Zone Fallback Orchestrator
     const routing = resolveZoneOrderRouting({
-      customerAddress: shippingAddress,
+      customerAddress: effectiveShippingAddress,
       cartItems: items,
       products,
       allUsers: users || [],
@@ -2831,10 +2863,10 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               selectedVariant: it.selectedVariant,
               quantity: it.quantity
             })),
-            shippingAddress,
+            effectiveShippingAddress,
             products,
             products,
-            shippingAddress.distanceKm,
+            effectiveShippingAddress.distanceKm,
             deliveryConfig,
             undefined,
             { pricingCategoryOverride: 'OUT_OF_ZONE' }
@@ -2928,7 +2960,7 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         : undefined;
 
     const assignmentLock: AssignmentLock | undefined = assignedDeliveryRiderId
-      ? { lockedRiderId: assignedDeliveryRiderId, lockedAt: createdAtStr, lockedBy: currentUser?.id || 'system', version: 1 }
+      ? { lockedRiderId: assignedDeliveryRiderId, lockedAt: createdAtStr, lockedBy: authenticatedUserId || 'guest', version: 1 }
       : undefined;
 
     const initialAuditEntry: ZoneRoutingAuditEntry = {
@@ -2940,8 +2972,8 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           : routing.routingOutcome === 'OUT_OF_ZONE_APPROVAL_REQUIRED'
           ? 'OUT_OF_ZONE_REQUEST_CREATED'
           : 'RIDER_UNAVAILABLE_PENDING',
-      actorId: currentUser?.id || 'cust-1',
-      actorName: currentUser?.fullName || 'গ্রাহক',
+      actorId: authenticatedUserId || 'guest',
+      actorName: validatedCustomer.customerName,
       actorRole: currentUser?.primaryRole || 'customer',
       zoneId: customerZone.zone_id,
       riderId: assignedDeliveryRiderId || routing.candidateOutOfZoneRider?.riderId,
@@ -2963,12 +2995,12 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       deliveryRiderId: assignedDeliveryRiderId,
       deliveryRiderName: assignedDeliveryRiderName,
       deliveryRiderPhone: assignedDeliveryRiderPhone,
-      routedDivision: shippingAddress.division || customerZone.division_name,
-      routedDistrict: shippingAddress.district || customerZone.district_name,
-      routedUpazila: shippingAddress.upazila || customerZone.upazila_name,
-      routedUnionOrArea: shippingAddress.unionName || shippingAddress.area || customerZone.upazila_name,
-      latitude: shippingAddress.latitude,
-      longitude: shippingAddress.longitude,
+      routedDivision: effectiveShippingAddress.division || customerZone.division_name,
+      routedDistrict: effectiveShippingAddress.district || customerZone.district_name,
+      routedUpazila: effectiveShippingAddress.upazila || customerZone.upazila_name,
+      routedUnionOrArea: effectiveShippingAddress.unionName || effectiveShippingAddress.area || customerZone.upazila_name,
+      latitude: effectiveShippingAddress.latitude,
+      longitude: effectiveShippingAddress.longitude,
       routedAt: createdAtStr
     };
 
@@ -2979,11 +3011,18 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       invoice: {
         invoiceNumber,
         orderId,
+        orderChannel: 'website',
+        isGuestOrder,
         generatedAt: createdAtStr,
-        customerName: currentUser?.fullName || 'সম্মানিত গ্রাহক',
-        customerPhone: currentUser?.mobileNumber || '+8801711223344',
-        customerEmail: currentUser?.email || 'customer@aponbazar.com',
-        shippingAddress,
+        customerName: validatedCustomer.customerName,
+        customerPhone: validatedCustomer.mobileNumber,
+        customerEmail: validatedCustomer.email,
+        additionalPhone: validatedCustomer.additionalMobile,
+        referenceName: validatedCustomer.referenceName,
+        referenceId: validatedCustomer.referenceId,
+        placementInfo: validatedCustomer.placementInfo,
+        referralId: validatedCustomer.referralId,
+        shippingAddress: effectiveShippingAddress,
         items,
         mrpTotal,
         subtotal,
@@ -3011,11 +3050,18 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         deliveryCategory: routing.deliveryCategory,
         outOfZoneDeliveryRequest: outOfZoneReq
       },
-      userId: currentUser?.id || 'cust-1',
-      customerName: currentUser?.fullName || 'সম্মানিত গ্রাহক',
-      customerPhone: currentUser?.mobileNumber || '+8801711223344',
-      customerEmail: currentUser?.email || 'customer@aponbazar.com',
-      shippingAddress,
+      orderChannel: 'website',
+      isGuestOrder,
+      userId: authenticatedUserId,
+      customerName: validatedCustomer.customerName,
+      customerPhone: validatedCustomer.mobileNumber,
+      customerEmail: validatedCustomer.email,
+      additionalPhone: validatedCustomer.additionalMobile,
+      referenceName: validatedCustomer.referenceName,
+      referenceId: validatedCustomer.referenceId,
+      placementInfo: validatedCustomer.placementInfo,
+      referralId: validatedCustomer.referralId,
+      shippingAddress: effectiveShippingAddress,
       items,
       mrpTotal,
       subtotal,
@@ -3036,8 +3082,7 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       paymentMethod,
       paymentStatus: paymentMethod === 'cod' ? 'unpaid' : 'paid',
       orderStatus: 'placed',
-      orderChannel: 'website',
-      customerId: currentUser?.id ? `CUST-${currentUser.id.slice(-5)}` : 'CUST-WEB-01',
+      customerId: authenticatedUserId ? `CUST-${authenticatedUserId.slice(-5)}` : undefined,
       deliveryCategory: routing.deliveryCategory,
       deliverySnapshot: withinZoneCalc.deliverySnapshot,
       zoneSnapshot,
@@ -3062,8 +3107,8 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         {
           status: 'placed',
           updatedByRole: 'customer',
-          updatedByUserId: currentUser?.id || 'cust-1',
-          updatedByUserName: currentUser?.fullName || 'সম্মানিত গ্রাহক',
+          updatedByUserId: authenticatedUserId || 'guest',
+          updatedByUserName: validatedCustomer.customerName,
           timestamp: createdAtStr,
           notes:
             routing.routingOutcome === 'SAME_ZONE_ASSIGNED'
@@ -3090,9 +3135,9 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     emitRoutingNotifications({
       orderId: newOrder.id,
       invoiceNumber,
-      customerUserId: currentUser?.id || 'cust-1',
+      customerUserId: authenticatedUserId || 'guest',
       customerName: newOrder.customerName,
-      shippingAddress,
+      shippingAddress: effectiveShippingAddress,
       routing,
       outOfZoneRequest: outOfZoneReq,
       otpCode,
@@ -3560,19 +3605,26 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (targetOrderForToast) {
       const target = targetOrderForToast as Order;
       sendNotification(
-        target.userId,
+        target.userId || 'guest',
         `অর্ডার স্ট্যাটাস আপডেট: ${newDetails.labelBn}`,
         `আপনার অর্ডার #${target.id} এর বর্তমান স্ট্যাটাস: ${newDetails.labelBn} (${newDetails.labelEn})। ${newDetails.description}`,
         'in_app',
         { orderId: target.id, status: newStatus }
       );
 
-      if (newStatus === 'delivered' && (target.paymentStatus === 'paid' || target.codCollected)) {
+      if (
+        newStatus === 'delivered' &&
+        (target.paymentStatus === 'paid' || target.codCollected) &&
+        target.userId &&
+        !target.isGuestOrder &&
+        target.userId !== 'guest'
+      ) {
         window.dispatchEvent(
           new CustomEvent('ORDER_DELIVERED_AND_PAID', {
             detail: {
               orderId: target.id,
               userId: target.userId,
+              isGuestOrder: Boolean(target.isGuestOrder),
               customerName: target.customerName,
               customerPhone: target.customerPhone
             }
@@ -3603,16 +3655,19 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       );
       addToast('ডেলিভারি কনফার্মড!', `অর্ডার ${orderId} সফলভাবে গ্রাহকের কাছে হ্যান্ডওভার করা হয়েছে।`);
       
-      window.dispatchEvent(
-        new CustomEvent('ORDER_DELIVERED_AND_PAID', {
-          detail: {
-            orderId: target.id,
-            userId: target.userId,
-            customerName: target.customerName,
-            customerPhone: target.customerPhone
-          }
-        })
-      );
+      if (target.userId && !target.isGuestOrder && target.userId !== 'guest') {
+        window.dispatchEvent(
+          new CustomEvent('ORDER_DELIVERED_AND_PAID', {
+            detail: {
+              orderId: target.id,
+              userId: target.userId,
+              isGuestOrder: Boolean(target.isGuestOrder),
+              customerName: target.customerName,
+              customerPhone: target.customerPhone
+            }
+          })
+        );
+      }
 
       return { success: true, message: 'ওটিপি সঠিক! ডেলিভারি সফলভাবে সম্পন্ন হয়েছে।' };
     }
@@ -3629,12 +3684,13 @@ export const ECommerceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     );
     addToast('সিওডি ক্যাশ সংরক্ষিত', `অর্ডার ${orderId} এর ক্যাশ অন ডেলিভারি টাকা গৃহীত হয়েছে।`);
     
-    if (target) {
+    if (target && target.userId && !target.isGuestOrder && target.userId !== 'guest') {
       window.dispatchEvent(
         new CustomEvent('ORDER_DELIVERED_AND_PAID', {
           detail: {
             orderId: target.id,
             userId: target.userId,
+            isGuestOrder: Boolean(target.isGuestOrder),
             customerName: target.customerName,
             customerPhone: target.customerPhone
           }

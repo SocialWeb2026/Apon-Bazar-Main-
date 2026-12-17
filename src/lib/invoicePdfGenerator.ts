@@ -151,17 +151,23 @@ const createInvoiceDomTemplate = (order: Order, explicitSettings?: Partial<Syste
         <div style="flex: 1; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px 16px;">
           <div style="font-size: 11px; font-weight: 800; color: #047857; text-transform: uppercase; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;">
             <span>১. গ্রাহক ও ডেলিভারি বিবরণ (Customer Details)</span>
-            ${order.customerId ? `<span style="font-size: 9px; background: #e0f2fe; color: #0369a1; padding: 2px 6px; border-radius: 4px; font-family: monospace;">${order.customerId}</span>` : ''}
+            ${order.isGuestOrder ? `<span style="font-size: 9px; background: #fef3c7; color: #92400e; padding: 2px 6px; border-radius: 4px; font-family: monospace;">GUEST ORDER</span>` : order.customerId ? `<span style="font-size: 9px; background: #e0f2fe; color: #0369a1; padding: 2px 6px; border-radius: 4px; font-family: monospace;">${order.customerId}</span>` : ''}
           </div>
           <div style="font-size: 13px; font-weight: 700; color: #0f172a;">${order.customerName || 'Customer'}</div>
           <div style="font-size: 11px; color: #334155; margin-top: 3px; font-family: monospace;">
-            <strong>Mobile (Verified):</strong> ${order.customerPhone || 'N/A'}
+            <strong>Mobile:</strong> ${order.customerPhone || 'N/A'}
           </div>
+          ${order.additionalPhone ? `<div style="font-size: 11px; color: #475569; margin-top: 2px; font-family: monospace;">Additional Contact: ${order.additionalPhone}</div>` : ''}
           ${order.customerEmail ? `<div style="font-size: 11px; color: #64748b; margin-top: 2px;">Email: ${order.customerEmail}</div>` : ''}
           <div style="font-size: 11px; color: #334155; margin-top: 6px; line-height: 1.4;">
             <strong style="color: #475569;">Delivery Address:</strong><br/>
             ${fullAddress}
           </div>
+          ${(order.referenceName || order.referenceId || order.referralId || order.placementInfo) ? `<div style="font-size: 10px; color: #64748b; margin-top: 6px; border-top: 1px dashed #cbd5e1; padding-top: 4px;">
+            ${order.referenceName || order.referenceId ? `<div>Reference: ${[order.referenceName, order.referenceId].filter(Boolean).join(' · ')}</div>` : ''}
+            ${order.referralId ? `<div>Referral ID: ${order.referralId}</div>` : ''}
+            ${order.placementInfo ? `<div>Placement: ${order.placementInfo}</div>` : ''}
+          </div>` : ''}
         </div>
 
         <!-- Right: Routing Hub & Fulfillment Details -->

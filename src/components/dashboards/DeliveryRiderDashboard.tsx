@@ -487,7 +487,7 @@ export const DeliveryRiderDashboard: React.FC = () => {
                     <div>
                       <span className="text-neutral-400 block">গন্তব্য ঠিকানা:</span>
                       <span className="font-semibold text-neutral-800 dark:text-neutral-200">
-                        {order.shippingAddress?.division || 'ঢাকা'} {'>'} {order.shippingAddress?.district || 'ঢাকা'} {'>'} {order.shippingAddress?.upazila || 'মিরপুর'} {'>'} {order.shippingAddress?.area || order.shippingAddress?.fullServiceAddress || 'ঠিকানা'}
+                        {order.shippingAddress?.division || 'ঢাকা'} {'>'} {order.shippingAddress?.district || 'ঢাকা'} {'>'} {order.shippingAddress?.upazila || 'মিরপুর'} {'>'} {order.shippingAddress?.fullServiceAddress || order.shippingAddress?.area || 'ঠিকানা'}
                       </span>
                     </div>
                     <div>

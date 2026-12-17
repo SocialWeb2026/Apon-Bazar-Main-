@@ -626,60 +626,65 @@ async function runTests() {
         });
         assert.equal(validPut.status, 200);
 
-        // Scenario 2: CSRF cookie missing (even with valid X-CSRF-Token header) = Reject (403)
+        // Scenario 2: CSRF cookie missing (even with valid Origin + X-CSRF-Token header) = Reject (403)
         const missingCookieRes = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: {
             Cookie: `apon_session=${encodeURIComponent(jar.sessionToken)}`,
             'X-CSRF-Token': jar.csrfToken,
+            Origin: baseUrl,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ fullName: 'No CSRF Cookie' })
         });
         assert.equal(missingCookieRes.status, 403);
 
-        // Scenario 3: CSRF header missing (both cookies present, no X-CSRF-Token) = Reject (403)
+        // Scenario 3: CSRF header missing (both cookies + valid Origin present, no X-CSRF-Token) = Reject (403)
         const missingHeaderRes = await fetch(`${baseUrl}/api/profile`, {
           method: 'PUT',
           headers: {
             Cookie: jar.rawCookieHeader,
+            Origin: baseUrl,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ fullName: 'No CSRF Header' })
         });
         assert.equal(missingHeaderRes.status, 403);
 
-        // Scenario 4: Mismatched CSRF token (header != cookie) = Reject (403)
+        // Scenario 4: Mismatched CSRF token (header != cookie, valid Origin present) = Reject (403)
         const mismatchHeaderRes = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: {
             Cookie: jar.rawCookieHeader,
             'X-CSRF-Token': 'wrong-csrf-token-value',
+            Origin: baseUrl,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ fullName: 'Mismatch CSRF Header' })
         });
         assert.equal(mismatchHeaderRes.status, 403);
 
-        // Scenario 4b: Forged matching cookie & header that do not match server session csrfToken = Reject (403)
+        // Scenario 4b: Forged matching cookie & header that do not match server session csrfToken (valid Origin present) = Reject (403)
         const forgedPair = 'attacker-forged-csrf-token-1234';
         const forgedMatchRes = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: {
             Cookie: `apon_session=${encodeURIComponent(jar.sessionToken)}; apon_csrf=${encodeURIComponent(forgedPair)}`,
             'X-CSRF-Token': forgedPair,
+            Origin: baseUrl,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ fullName: 'Forged Matching Pair' })
         });
         assert.equal(forgedMatchRes.status, 403);
 
-        // Scenario 5: X-Requested-With only (without X-CSRF-Token) = Reject (403)
+        // Scenario 5: X-Requested-With only (without X-CSRF-Token, even with valid Origin) = Reject (403)
         const xrwWithBothCookies = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: {
             Cookie: jar.rawCookieHeader,
             'X-Requested-With': 'XMLHttpRequest',
+            Origin: baseUrl,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ fullName: 'XRW Bypass Attempt 1' })
@@ -691,6 +696,7 @@ async function runTests() {
           headers: {
             Cookie: `apon_session=${encodeURIComponent(jar.sessionToken)}`,
             'X-Requested-With': 'XMLHttpRequest',
+            Origin: baseUrl,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -701,7 +707,7 @@ async function runTests() {
         });
         assert.equal(xrwSessionOnly.status, 403);
 
-        // Scenario 6: Invalid Origin (cross-origin, malformed, null, HTTPS downgrade) = Reject (403)
+        // Scenario 6: Invalid Origin (cross-origin, malformed, null, scheme mismatch, unsupported protocol) = Reject (403)
         const crossOriginRes = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: {
@@ -737,6 +743,30 @@ async function runTests() {
           body: JSON.stringify({ fullName: 'Null Origin Attempt' })
         });
         assert.equal(nullOriginRes.status, 403);
+
+        const unsupportedProtoOriginRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: `ftp://${parsedHost}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Unsupported Protocol Origin' })
+        });
+        assert.equal(unsupportedProtoOriginRes.status, 403);
+
+        const schemeMismatchRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            Origin: `https://${parsedHost}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'HTTPS Origin on HTTP Server' })
+        });
+        assert.equal(schemeMismatchRes.status, 403);
 
         // Scenario 7: Valid session + valid CSRF but MISSING Origin across PATCH/PUT/POST/DELETE/logout = Reject (403)
         const missingOriginPatch = await fetch(`${baseUrl}/api/profile`, {
@@ -866,6 +896,20 @@ async function runTests() {
         });
         assert.equal(multiHostProxyAttack.status, 403);
 
+        const multiProtoProxyAttack = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: jar.rawCookieHeader,
+            'X-CSRF-Token': jar.csrfToken,
+            'X-Forwarded-Host': 'proxy.aponbazar.test',
+            'X-Forwarded-Proto': 'http, https',
+            Origin: 'https://proxy.aponbazar.test',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ fullName: 'Multi Proto Smuggle Attempt' })
+        });
+        assert.equal(multiProtoProxyAttack.status, 403);
+
         const insecureOriginOverHttpsProxy = await fetch(`${baseUrl}/api/profile`, {
           method: 'PATCH',
           headers: {
@@ -880,7 +924,7 @@ async function runTests() {
         });
         assert.equal(insecureOriginOverHttpsProxy.status, 403);
 
-        const untrustedProxyCheck = verifyCsrfForCookieMutation(
+        const untrustedProxyHostCheck = verifyCsrfForCookieMutation(
           {
             method: 'PATCH',
             secure: false,
@@ -904,7 +948,33 @@ async function runTests() {
             authMethod: 'cookie'
           }
         );
-        assert.equal(untrustedProxyCheck.valid, false);
+        assert.equal(untrustedProxyHostCheck.valid, false);
+
+        const untrustedProxyProtoCheck = verifyCsrfForCookieMutation(
+          {
+            method: 'PATCH',
+            secure: false,
+            headers: {
+              host: '127.0.0.1:3000',
+              'x-forwarded-proto': 'https',
+              origin: 'https://127.0.0.1:3000',
+              cookie: jar.rawCookieHeader,
+              'x-csrf-token': jar.csrfToken
+            },
+            app: { get: () => false }
+          } as any,
+          {
+            sessionId: 'ses_unit',
+            userId: otherCustomerId,
+            primaryRole: 'customer',
+            tokenVersion: 1,
+            csrfToken: jar.csrfToken,
+            issuedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            authMethod: 'cookie'
+          }
+        );
+        assert.equal(untrustedProxyProtoCheck.valid, false);
 
         // Bearer authentication remains unaffected on state-changing requests even without Origin/CSRF
         const bearerPatch = await fetch(`${baseUrl}/api/profile`, {

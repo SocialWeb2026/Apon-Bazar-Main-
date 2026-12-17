@@ -24,7 +24,6 @@ import { GoogleMapLogisticsView } from './GoogleMapLogisticsView';
 import { VendorProductFormModal } from './VendorProductFormModal';
 import { MultiChannelOrderModal } from './MultiChannelOrderModal';
 import { NetworkMemberProfileModal } from '../profile/NetworkMemberProfileModal';
-import { CustomerAuthModal } from '../auth/CustomerAuthModal';
 import { DeliveryRiderAdBanner } from './DeliveryRiderAdBanner';
 
 import {
@@ -66,7 +65,6 @@ export const ECommerceStorefront: React.FC = () => {
   const [isCompareOpen, setIsCompareOpen] = useState(false);
   const [isVendorFormOpen, setIsVendorFormOpen] = useState(false);
   const [showMapSection, setShowMapSection] = useState(false);
-  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isMultiChannelOpen, setIsMultiChannelOpen] = useState(false);
   const [selectedChannel, setSelectedChannel] = useState<OrderChannel>('whatsapp');
 
@@ -74,12 +72,6 @@ export const ECommerceStorefront: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [directBuyItem, setDirectBuyItem] = useState<{
-    product: Product;
-    selectedVariant?: ProductVariant;
-    quantity: number;
-  } | undefined>(undefined);
-
-  const [pendingDirectBuy, setPendingDirectBuy] = useState<{
     product: Product;
     selectedVariant?: ProductVariant;
     quantity: number;
@@ -248,22 +240,8 @@ export const ECommerceStorefront: React.FC = () => {
   };
 
   const handleBuyNowDirect = (product: Product, variant?: ProductVariant, qty = 1) => {
-    if (!isLoggedIn) {
-      setPendingDirectBuy({ product, selectedVariant: variant, quantity: qty });
-      setIsAuthModalOpen(true);
-    } else {
-      setDirectBuyItem({ product, selectedVariant: variant, quantity: qty });
-      setIsCheckoutOpen(true);
-    }
-  };
-
-  const handleAuthSuccess = () => {
-    setIsAuthModalOpen(false);
-    if (pendingDirectBuy) {
-      setDirectBuyItem(pendingDirectBuy);
-      setIsCheckoutOpen(true);
-      setPendingDirectBuy(undefined);
-    }
+    setDirectBuyItem({ product, selectedVariant: variant, quantity: qty });
+    setIsCheckoutOpen(true);
   };
 
   const handleResetFilters = () => {
@@ -497,14 +475,6 @@ export const ECommerceStorefront: React.FC = () => {
       <NetworkMemberProfileModal
         isOpen={isAccountModalOpen}
         onClose={() => setIsAccountModalOpen(false)}
-      />
-
-      <CustomerAuthModal
-        isOpen={isAuthModalOpen}
-        onClose={() => setIsAuthModalOpen(false)}
-        onSuccess={handleAuthSuccess}
-        pendingProductName={pendingDirectBuy?.product.titleBn}
-        pendingQuantity={pendingDirectBuy?.quantity}
       />
 
       <MultiChannelOrderModal

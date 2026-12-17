@@ -6,6 +6,7 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import { createBinaryTreeStore, defaultBinaryTreeStore } from './src/server/binaryTreeStore';
@@ -5562,8 +5563,42 @@ function generateFallbackChatReply(message: string, userRole: string, customerNa
   return `আসসালামু আলাইকুম! APON BAZAR (আপন বাজার) ২৪/৭ AI গ্রাহক সেবায় স্বাগতম। আমি কীভাবে আপনাকে কেনাকাটা বা অর্ডার সংক্রান্ত তথ্যে সহায়তা করতে পারি?`;
 }
 
+function resolveStartServerSessionSecret(): string | undefined {
+  const fromEnv = (process.env.SESSION_SECRET || process.env.AUTH_JWT_SECRET || '').trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+
+  const runtimeKeyPath = path.join(os.tmpdir(), 'aponbazar-runtime-session.key');
+  try {
+    if (fs.existsSync(runtimeKeyPath)) {
+      const existing = fs.readFileSync(runtimeKeyPath, 'utf8').trim();
+      if (existing.length >= 32) {
+        return existing;
+      }
+    }
+  } catch {
+    // Fall through to generate a fresh CSPRNG runtime key
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(runtimeKeyPath, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Non-fatal if tmpdir is restricted; in-memory CSPRNG key still secures this instance
+  }
+
+  if (String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production') {
+    console.warn(
+      '[Security Warning] SESSION_SECRET / AUTH_JWT_SECRET env var not set; using CSPRNG instance signing key. Set SESSION_SECRET (>=32 chars) for multi-instance session persistence.'
+    );
+  }
+  return generated;
+}
+
 export async function startServer(port = Number(process.env.PORT) || 3000) {
-  const { app, sessionStore, stores } = await createAponBazarApp();
+  const sessionSecret = resolveStartServerSessionSecret();
+  const { app, sessionStore, stores } = await createAponBazarApp({ sessionSecret });
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Enterprise Server running on http://0.0.0.0:${port}`);
   });

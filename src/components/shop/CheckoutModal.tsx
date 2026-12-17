@@ -7,7 +7,6 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useECommerce } from '../../context/ECommerceContext';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
-import { CustomerRegistrationForm } from '../auth/CustomerRegistrationForm';
 import { BrandLogo } from '../common/BrandLogo';
 import { formatPV, formatTP } from '../../lib/ecommerce-data';
 import {
@@ -20,6 +19,12 @@ import {
 } from '../../lib/pricing';
 import { calculateCartDelivery } from '../../lib/deliveryWeightCalculator';
 import { downloadInvoicePDF, printInvoiceView } from '../../lib/invoicePdfGenerator';
+import {
+  validateOrderCustomerInfo,
+  buildOrderCustomerPrefill,
+  mergeOrderDeliveryAddress,
+  OrderCustomerValidationErrors
+} from '../../lib/orderCustomerValidation';
 import { ServiceAddress, PaymentMethod, Order } from '../../types';
 import { BDAddressPicker, BDAddressFields } from '../common/BDAddressPicker';
 import {
@@ -53,8 +58,15 @@ import {
   FileText,
   MapPin,
   Compass,
-  ArrowRight
+  ArrowRight,
+  User,
+  Phone,
+  ChevronDown,
+  ChevronUp,
+  LogIn,
+  UserPlus
 } from 'lucide-react';
+import { CustomerAuthModal } from '../auth/CustomerAuthModal';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -72,7 +84,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   directProductOrder
 }) => {
   const { t } = useLanguage();
-  const { currentUser, isLoggedIn, updateMandatoryAddress, users } = useAuth();
+  const { currentUser, isLoggedIn, users } = useAuth();
   const isCustomerAuthenticated = Boolean(isLoggedIn && currentUser && currentUser.id !== 'guest');
   const {
     cart,
@@ -85,7 +97,24 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     deliveryConfig
   } = useECommerce();
 
-  // Address Form State via BDAddressFields (with zone-validated initial coordinates)
+  // Simplified 3 Mandatory Customer Fields
+  const initialPrefill = buildOrderCustomerPrefill(isCustomerAuthenticated ? currentUser : null);
+  const [customerName, setCustomerName] = useState<string>(initialPrefill.customerName);
+  const [mobileNumber, setMobileNumber] = useState<string>(initialPrefill.mobileNumber);
+  const [deliveryAddress, setDeliveryAddress] = useState<string>(initialPrefill.deliveryAddress);
+
+  // Strictly Optional Order Fields (never required, never auto-assigned)
+  const [additionalMobile, setAdditionalMobile] = useState<string>('');
+  const [customerEmail, setCustomerEmail] = useState<string>('');
+  const [referenceName, setReferenceName] = useState<string>('');
+  const [referenceId, setReferenceId] = useState<string>('');
+  const [referralId, setReferralId] = useState<string>('');
+  const [placementInfo, setPlacementInfo] = useState<string>('');
+  const [showOptionalFields, setShowOptionalFields] = useState<boolean>(false);
+  const [showZoneAddressPicker, setShowZoneAddressPicker] = useState<boolean>(false);
+  const [fieldErrors, setFieldErrors] = useState<OrderCustomerValidationErrors>({});
+
+  // Address Form State via BDAddressFields (optional zone refinement with zone-validated defaults)
   const initialDiv = currentUser?.mandatoryAddress?.division || 'ঢাকা';
   const initialDist = currentUser?.mandatoryAddress?.district || 'ঢাকা';
   const initialUpz = currentUser?.mandatoryAddress?.upazila || 'ধানমন্ডি';
@@ -101,16 +130,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     upazila: initialUpz,
     unionName: currentUser?.mandatoryAddress?.unionName || 'ধানমন্ডি আ/এ',
     ward: currentUser?.mandatoryAddress?.ward || 'ওয়ার্ড ০১',
-    area: currentUser?.mandatoryAddress?.area || 'সোবহানবাগ রোড, বাড়ি ২৭',
-    marketBazar: currentUser?.mandatoryAddress?.marketBazar || 'রাপা প্লাজা',
+    area: currentUser?.mandatoryAddress?.area || '',
+    marketBazar: currentUser?.mandatoryAddress?.marketBazar || '',
     postalCode: currentUser?.mandatoryAddress?.postalCode || '১২০৯',
-    fullServiceAddress: currentUser?.mandatoryAddress?.fullServiceAddress || 'সোবহানবাগ রোড, বাড়ি ২৭, ওয়ার্ড ০১, ধানমন্ডি আ/এ, ধানমন্ডি, ঢাকা, ঢাকা বিভাগ (১২০৯)',
+    fullServiceAddress: initialPrefill.deliveryAddress,
     latitude: initialValidatedCoords.lat,
     longitude: initialValidatedCoords.lng
   });
   const [isPaurashava, setIsPaurashava] = useState<boolean>(currentUser?.mandatoryAddress?.isPaurashava !== undefined ? currentUser.mandatoryAddress.isPaurashava : true);
   const [distanceKm, setDistanceKm] = useState<number>(currentUser?.mandatoryAddress?.distanceKm !== undefined ? currentUser.mandatoryAddress.distanceKm : 1);
-  const [isAddressValid, setIsAddressValid] = useState<boolean>(true);
 
   // Delivery, Payment, Loading, Error
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cod');
@@ -118,10 +146,32 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [isPlacingOrder, setIsPlacingOrder] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [authModalTab, setAuthModalTab] = useState<'login' | 'signup' | null>(null);
 
-  const currentAddress: ServiceAddress = {
+  // Prefill ONLY the 3 mandatory fields from logged-in profile on open (never overwrite profile)
+  useEffect(() => {
+    if (!isOpen) return;
+    setConfirmedOrder(null);
+    setErrorMessage(null);
+    setFieldErrors({});
+
+    const prefill = buildOrderCustomerPrefill(isCustomerAuthenticated ? currentUser : null);
+    setCustomerName(prefill.customerName);
+    setMobileNumber(prefill.mobileNumber);
+    setDeliveryAddress(prefill.deliveryAddress);
+
+    setAdditionalMobile('');
+    setCustomerEmail('');
+    setReferenceName('');
+    setReferenceId('');
+    setReferralId('');
+    setPlacementInfo('');
+    setAuthModalTab(null);
+  }, [isOpen, isCustomerAuthenticated, currentUser?.id]);
+
+  const baseAddress: ServiceAddress = {
     id: 'addr-checkout',
-    userId: currentUser?.id || 'guest',
+    userId: isCustomerAuthenticated && currentUser?.id ? currentUser.id : 'guest',
     title: 'চেকআউট ডেলিভারি ঠিকানা',
     division: addressData.division,
     district: addressData.district,
@@ -131,7 +181,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     area: addressData.area,
     marketBazar: addressData.marketBazar,
     postalCode: addressData.postalCode,
-    fullServiceAddress: addressData.fullServiceAddress,
+    fullServiceAddress: deliveryAddress.trim() || addressData.fullServiceAddress,
     latitude: addressData.latitude,
     longitude: addressData.longitude,
     isPaurashava,
@@ -140,6 +190,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
+
+  const currentAddress: ServiceAddress = mergeOrderDeliveryAddress(
+    baseAddress,
+    deliveryAddress || baseAddress.fullServiceAddress
+  );
 
   const logistics = calculateNearestLogistics(currentAddress);
 
@@ -238,6 +293,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       else setPaymentMethod('wallet');
     }
   }, [availablePaymentOptions, paymentMethod]);
+
+  // Guests cannot spend an authenticated wallet balance; fall back to COD if needed
+  useEffect(() => {
+    if (!isCustomerAuthenticated && paymentMethod === 'wallet') {
+      setPaymentMethod(availablePaymentOptions.cod ? 'cod' : 'online_bkash');
+    }
+  }, [isCustomerAuthenticated, paymentMethod, availablePaymentOptions.cod]);
 
   // Delivery Zone Foundation (1 Upazila/Thana = 1 Delivery Zone)
   const customerZone = useMemo(() => {
@@ -369,14 +431,27 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const handleConfirmOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    setFieldErrors({});
 
-    if (!isAddressValid) {
-      setErrorMessage('অনুগ্রহ করে আপনার ডেলিভারি ঠিকানা (বিভাগ, জেলা, উপজেলা, এলাকা ও পোস্টাল কোড) সঠিকভাবে নির্দেশ করুন।');
-      return;
-    }
+    const customerInput = {
+      customerName,
+      mobileNumber,
+      deliveryAddress,
+      referenceName,
+      referenceId,
+      placementInfo,
+      referralId,
+      additionalMobile,
+      email: customerEmail
+    };
 
-    if (!addressData.area || !addressData.area.trim()) {
-      setErrorMessage('অনুগ্রহ করে ডেলিভারি এলাকা, সড়ক অথবা গৃহ নম্বর পূরণ করুন।');
+    const validation = validateOrderCustomerInfo(customerInput);
+    if (!validation.isValid || !validation.sanitized) {
+      setFieldErrors(validation.errors);
+      setErrorMessage(
+        validation.firstError ||
+          'অনুগ্রহ করে গ্রাহকের নাম, সঠিক মোবাইল নম্বর এবং ডেলিভারি ঠিকানা প্রদান করুন।'
+      );
       return;
     }
 
@@ -388,17 +463,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setIsPlacingOrder(true);
 
     try {
-      if (updateMandatoryAddress) {
-        updateMandatoryAddress(currentAddress);
-      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
 
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      const orderShippingAddress = mergeOrderDeliveryAddress(
+        currentAddress,
+        validation.sanitized.deliveryAddress
+      );
 
       const order = placeOrder(
-        currentAddress,
+        orderShippingAddress,
         paymentMethod,
-        notes,
-        directProductOrder
+        notes.trim() || undefined,
+        directProductOrder,
+        customerInput
       );
 
       if (order) {
@@ -433,9 +510,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <h2 className="font-black text-neutral-900 dark:text-white text-base">
               {confirmedOrder
                 ? 'অর্ডার ইনভয়েস ও কনফার্মেশন'
-                : !isCustomerAuthenticated
-                ? 'কাস্টমার রেজিস্ট্রেশন (Customer Only)'
-                : 'অর্ডার চেকআউট ও ডেলিভারি গেটওয়ে'}
+                : 'অর্ডার চেকআউট ও ডেলিভারি তথ্য'}
             </h2>
           </div>
           <button
@@ -459,9 +534,20 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               <p className="text-xs text-emerald-700 dark:text-emerald-300">
                 অর্ডার নম্বর: <strong className="font-mono text-sm">{confirmedOrder.id}</strong>
               </p>
-              <p className="text-xs font-bold text-emerald-800 dark:text-emerald-200">
-                অর্ডার স্ট্যাটাস: <span className="bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100 px-2.5 py-0.5 rounded-md font-mono text-xs uppercase">Order Placed</span>
-              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-200">
+                <span>
+                  অর্ডার স্ট্যাটাস: <span className="bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100 px-2.5 py-0.5 rounded-md font-mono text-xs uppercase">Order Placed</span>
+                </span>
+                {confirmedOrder.isGuestOrder ? (
+                  <span className="bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 px-2.5 py-0.5 rounded-md text-xs border border-amber-300 dark:border-amber-800">
+                    Guest Order — একাউন্ট ছাড়াই অর্ডার সম্পন্ন হয়েছে
+                  </span>
+                ) : confirmedOrder.customerId ? (
+                  <span className="bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 px-2.5 py-0.5 rounded-md font-mono text-xs border border-emerald-300">
+                    {confirmedOrder.customerId}
+                  </span>
+                ) : null}
+              </div>
               <div className="inline-block px-3 py-1 bg-white dark:bg-neutral-900 rounded-lg text-xs font-bold text-neutral-800 dark:text-neutral-200 border border-emerald-300">
                 ডেলিভারি ওটিপি কোড: <strong className="text-rose-600 font-mono text-sm">{confirmedOrder.otpCode}</strong> (রাইডারকে দেখাবেন)
               </div>
@@ -508,9 +594,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               {/* Shipping Details */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
-                  <span className="font-bold text-neutral-500 block text-[10px]">গ্রাহকের নাম ও সার্ভিস ঠিকানা:</span>
+                  <span className="font-bold text-neutral-500 block text-[10px]">গ্রাহকের নাম ও ডেলিভারি ঠিকানা:</span>
                   <p className="font-bold text-neutral-900 dark:text-white">{confirmedOrder.customerName || 'গ্রাহক'}</p>
-                  <p className="text-neutral-600 dark:text-neutral-300">ফোন: {confirmedOrder.customerPhone || 'N/A'}</p>
+                  <p className="text-neutral-600 dark:text-neutral-300">মোবাইল: {confirmedOrder.customerPhone || 'N/A'}</p>
+                  {confirmedOrder.additionalPhone && (
+                    <p className="text-neutral-500 text-[11px]">অতিরিক্ত নম্বর: {confirmedOrder.additionalPhone}</p>
+                  )}
+                  {confirmedOrder.customerEmail && (
+                    <p className="text-neutral-500 text-[11px]">ইমেইল: {confirmedOrder.customerEmail}</p>
+                  )}
                   <p className="text-neutral-500 text-[11px]">
                     {confirmedOrder.shippingAddress?.fullServiceAddress ||
                       [
@@ -520,6 +612,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         confirmedOrder.shippingAddress?.district
                       ].filter(Boolean).join(', ') || 'ঠিকানা সংগৃহীত'}
                   </p>
+                  {(confirmedOrder.referenceName || confirmedOrder.referenceId || confirmedOrder.referralId || confirmedOrder.placementInfo) && (
+                    <div className="mt-1 pt-1 border-t border-neutral-200 dark:border-neutral-700 text-[10px] text-neutral-500 space-y-0.5">
+                      {(confirmedOrder.referenceName || confirmedOrder.referenceId) && (
+                        <p>রেফারেন্স: {[confirmedOrder.referenceName, confirmedOrder.referenceId].filter(Boolean).join(' · ')}</p>
+                      )}
+                      {confirmedOrder.referralId && <p>রেফারেল আইডি: {confirmedOrder.referralId}</p>}
+                      {confirmedOrder.placementInfo && <p>প্লেসমেন্ট তথ্য: {confirmedOrder.placementInfo}</p>}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -700,53 +801,327 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </button>
             </div>
           </div>
-        ) : !isCustomerAuthenticated ? (
-          /* Customer Only Registration / Login View */
-          <div className="p-4 sm:p-6">
-            <CustomerRegistrationForm
-              source="checkout"
-              title="কাস্টমার রেজিস্ট্রেশন (Customer Only)"
-              subtitle="অর্ডার সম্পন্ন করতে কাস্টমার একাউন্টে প্রবেশ করুন"
-              pendingProductName={
-                directProductOrder
-                  ? (directProductOrder.product.titleBn || directProductOrder.product.title)
-                  : (cart[0]?.product?.titleBn || cart[0]?.product?.title || cart[0]?.productTitle || 'Tooth Paste')
-              }
-              pendingQuantity={
-                directProductOrder
-                  ? directProductOrder.quantity
-                  : (cart.reduce((sum, item) => sum + item.quantity, 0) || 1)
-              }
-              showTabs={true}
-              onClose={onClose}
-              onSuccess={(summary) => {
-                if (summary.fullServiceAddress) {
-                  setAddressData((prev) => ({
-                    ...prev,
-                    fullServiceAddress: summary.fullServiceAddress
-                  }));
-                }
-              }}
-            />
-          </div>
         ) : (
-          /* Checkout Form */
-          <form onSubmit={handleConfirmOrder} className="p-6 space-y-6">
-            
-            {/* 1. Address Selection via BDAddressPicker */}
-            <div className="space-y-3">
-              <BDAddressPicker
-                initialAddress={addressData}
-                onChange={(data, valid) => {
-                  setAddressData(data);
-                  setIsAddressValid(valid);
-                }}
-                lang="bn"
-                title="১. শিপিং, বিলিং ও ডেলিভারি সার্ভিস ঠিকানা (বাংলাদেশ প্রশাসনিক এড্রেস সিষ্টেম)"
-                subtitle="আপনার সঠিক বিভাগ, জেলা, উপজেলা, ইউনিয়ন, ওয়ার্ড, গ্রাম ও বাজার পছন্দ করুন"
-              />
+          /* Simplified Mobile-Friendly Checkout Form */
+          <form onSubmit={handleConfirmOrder} noValidate className="p-4 sm:p-6 space-y-5">
 
-              {/* Delivery Zone Decision & Location Foundation */}
+            {/* Non-Blocking Guest vs Optional Account Actions */}
+            {!isCustomerAuthenticated && (
+              <div className="p-4 bg-emerald-50/70 dark:bg-emerald-950/30 rounded-2xl border border-emerald-200 dark:border-emerald-800/80 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs sm:text-sm font-black text-emerald-950 dark:text-emerald-200">
+                      একাউন্ট ছাড়াই গেস্ট অর্ডার করুন অথবা চাইলে লগইন/রেজিস্ট্রেশন করুন
+                    </h3>
+                    <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80">
+                      পণ্য কিনতে কোনো একাউন্ট, Customer ID বা রেফারেল বাধ্যতামূলক নয় — নিচে নাম, মোবাইল ও ঠিকানা দিলেই অর্ডার হবে।
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nameEl = document.getElementById('checkout-customer-name');
+                      nameEl?.focus();
+                    }}
+                    className="py-2.5 px-3 rounded-xl bg-emerald-600 text-white font-bold text-xs shadow-xs flex items-center justify-center gap-1.5 text-center cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>Continue as Guest — Order Without Account</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAuthModalTab('login')}
+                    className="py-2.5 px-3 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-800 dark:text-neutral-200 border border-neutral-300 dark:border-neutral-700 font-bold text-xs flex items-center justify-center gap-1.5 text-center cursor-pointer transition-colors"
+                  >
+                    <LogIn className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Login to Customer Account</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAuthModalTab('signup')}
+                    className="py-2.5 px-3 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-800 dark:text-neutral-200 border border-neutral-300 dark:border-neutral-700 font-bold text-xs flex items-center justify-center gap-1.5 text-center cursor-pointer transition-colors"
+                  >
+                    <UserPlus className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>Create Customer Account — Join Binary Network</span>
+                  </button>
+                </div>
+              </div>
+            )}
+            
+            {/* 1. Simplified Mandatory Customer Info (ONLY 3 Required Fields) */}
+            <div className="p-4 sm:p-5 bg-white dark:bg-neutral-900 rounded-2xl border border-neutral-200 dark:border-neutral-800 space-y-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
+                <div>
+                  <h3 className="text-sm font-black text-neutral-900 dark:text-white flex items-center gap-2">
+                    <User className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>১. গ্রাহকের তথ্য ও ডেলিভারি ঠিকানা</span>
+                  </h3>
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
+                    অর্ডার সম্পন্ন করতে শুধু নিচের ৩টি আবশ্যক তথ্য দিন
+                  </p>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  ৩টি তথ্য আবশ্যক (*)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {/* Required 1: Customer Name */}
+                <div className="space-y-1">
+                  <label
+                    htmlFor="checkout-customer-name"
+                    className="block text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                  >
+                    গ্রাহকের নাম (Customer Name) <span className="text-rose-600">*</span>
+                  </label>
+                  <div className="relative">
+                    <User className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="checkout-customer-name"
+                      name="customerName"
+                      type="text"
+                      value={customerName}
+                      onChange={(e) => {
+                        setCustomerName(e.target.value);
+                        if (fieldErrors.customerName) {
+                          setFieldErrors((prev) => ({ ...prev, customerName: undefined }));
+                        }
+                      }}
+                      placeholder="আপনার সম্পূর্ণ নাম লিখুন"
+                      className={`w-full pl-9 pr-3 py-2.5 text-sm bg-neutral-50 dark:bg-neutral-800 border rounded-xl text-neutral-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500 ${
+                        fieldErrors.customerName
+                          ? 'border-rose-500 ring-1 ring-rose-500'
+                          : 'border-neutral-300 dark:border-neutral-700'
+                      }`}
+                      required
+                    />
+                  </div>
+                  {fieldErrors.customerName && (
+                    <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                      {fieldErrors.customerName}
+                    </p>
+                  )}
+                </div>
+
+                {/* Required 2: Mobile Number */}
+                <div className="space-y-1">
+                  <label
+                    htmlFor="checkout-mobile-number"
+                    className="block text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                  >
+                    মোবাইল নম্বর (Mobile Number) <span className="text-rose-600">*</span>
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="checkout-mobile-number"
+                      name="mobileNumber"
+                      type="tel"
+                      inputMode="tel"
+                      value={mobileNumber}
+                      onChange={(e) => {
+                        setMobileNumber(e.target.value);
+                        if (fieldErrors.mobileNumber) {
+                          setFieldErrors((prev) => ({ ...prev, mobileNumber: undefined }));
+                        }
+                      }}
+                      placeholder="017XXXXXXXX"
+                      className={`w-full pl-9 pr-3 py-2.5 text-sm font-mono bg-neutral-50 dark:bg-neutral-800 border rounded-xl text-neutral-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500 ${
+                        fieldErrors.mobileNumber
+                          ? 'border-rose-500 ring-1 ring-rose-500'
+                          : 'border-neutral-300 dark:border-neutral-700'
+                      }`}
+                      required
+                    />
+                  </div>
+                  {fieldErrors.mobileNumber ? (
+                    <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                      {fieldErrors.mobileNumber}
+                    </p>
+                  ) : (
+                    <p className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                      বাংলাদেশি ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Required 3: Delivery Address */}
+              <div className="space-y-1">
+                <label
+                  htmlFor="checkout-delivery-address"
+                  className="block text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                >
+                  ডেলিভারি ঠিকানা (Delivery Address) <span className="text-rose-600">*</span>
+                </label>
+                <div className="relative">
+                  <MapPin className="w-4 h-4 text-neutral-400 absolute left-3 top-3 pointer-events-none" />
+                  <textarea
+                    id="checkout-delivery-address"
+                    name="deliveryAddress"
+                    rows={2}
+                    value={deliveryAddress}
+                    onChange={(e) => {
+                      setDeliveryAddress(e.target.value);
+                      if (fieldErrors.deliveryAddress) {
+                        setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
+                      }
+                    }}
+                    placeholder="বাড়ি নং, রোড নং, এলাকা, থানা/উপজেলা, জেলা লিখুন"
+                    className={`w-full pl-9 pr-3 py-2.5 text-sm bg-neutral-50 dark:bg-neutral-800 border rounded-xl text-neutral-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500 ${
+                      fieldErrors.deliveryAddress
+                        ? 'border-rose-500 ring-1 ring-rose-500'
+                        : 'border-neutral-300 dark:border-neutral-700'
+                    }`}
+                    required
+                  />
+                </div>
+                {fieldErrors.deliveryAddress && (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                    {fieldErrors.deliveryAddress}
+                  </p>
+                )}
+              </div>
+
+              {/* Optional Customer & Reference Fields (Collapsible, Always Optional) */}
+              <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800">
+                <button
+                  type="button"
+                  onClick={() => setShowOptionalFields((prev) => !prev)}
+                  className="w-full flex items-center justify-between py-2 px-3 rounded-xl bg-neutral-50 dark:bg-neutral-800/70 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-xs font-bold text-neutral-700 dark:text-neutral-200 transition-colors cursor-pointer"
+                >
+                  <span>ঐচ্ছিক তথ্য যোগ করুন — রেফারেন্স, প্লেসমেন্ট, ইমেইল, অতিরিক্ত নম্বর (Optional)</span>
+                  {showOptionalFields ? (
+                    <ChevronUp className="w-4 h-4 text-neutral-500 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-neutral-500 shrink-0" />
+                  )}
+                </button>
+
+                {showOptionalFields && (
+                  <div className="mt-3 p-3.5 rounded-xl bg-neutral-50/70 dark:bg-neutral-800/40 border border-neutral-200 dark:border-neutral-700/80 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="block font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
+                        অতিরিক্ত যোগাযোগ নম্বর (Additional Contact) <span className="text-[10px] font-normal text-neutral-400">(ঐচ্ছিক)</span>
+                      </label>
+                      <input
+                        type="tel"
+                        inputMode="tel"
+                        value={additionalMobile}
+                        onChange={(e) => setAdditionalMobile(e.target.value)}
+                        placeholder="বিকল্প মোবাইল নম্বর (ঐচ্ছিক)"
+                        className="w-full px-3 py-2 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-xl text-neutral-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
+                        ইমেইল ঠিকানা (Email Address) <span className="text-[10px] font-normal text-neutral-400">(ঐচ্ছিক)</span>
+                      </label>
+                      <input
+                        type="email"
+                        value={customerEmail}
+                        onChange={(e) => setCustomerEmail(e.target.value)}
+                        placeholder="name@example.com (ঐচ্ছিক)"
+                        className="w-full px-3 py-2 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-xl text-neutral-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
+                        রেফারেন্সের নাম (Reference Name) <span className="text-[10px] font-normal text-neutral-400">(ঐচ্ছিক)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={referenceName}
+                        onChange={(e) => setReferenceName(e.target.value)}
+                        placeholder="রেফারেন্সের নাম (ঐচ্ছিক)"
+                        className="w-full px-3 py-2 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-xl text-neutral-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
+                        রেফারেন্স আইডি (Reference ID) <span className="text-[10px] font-normal text-neutral-400">(ঐচ্ছিক)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={referenceId}
+                        onChange={(e) => setReferenceId(e.target.value)}
+                        placeholder="রেফারেন্স আইডি (ঐচ্ছিক)"
+                        className="w-full px-3 py-2 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-xl text-neutral-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
+                        রেফারেল আইডি (Referral ID) <span className="text-[10px] font-normal text-neutral-400">(ঐচ্ছিক)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={referralId}
+                        onChange={(e) => setReferralId(e.target.value)}
+                        placeholder="রেফারেল আইডি (ঐচ্ছিক)"
+                        className="w-full px-3 py-2 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-xl text-neutral-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
+                        প্লেসমেন্ট তথ্য (Placement Information) <span className="text-[10px] font-normal text-neutral-400">(ঐচ্ছিক)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={placementInfo}
+                        onChange={(e) => setPlacementInfo(e.target.value)}
+                        placeholder="প্লেসমেন্ট আইডি / পজিশন (ঐচ্ছিক)"
+                        className="w-full px-3 py-2 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-xl text-neutral-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Optional Administrative Zone Selection (Collapsible, Never Blocks Order) */}
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowZoneAddressPicker((prev) => !prev)}
+                  className="w-full flex items-center justify-between py-2 px-3 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/30 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 border border-emerald-200/80 dark:border-emerald-800/70 text-xs font-bold text-emerald-800 dark:text-emerald-300 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Compass className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>ডেলিভারি জোন ও বিস্তারিত এলাকা নির্বাচন ({customerZone.zone_name_bn}) — ঐচ্ছিক</span>
+                  </span>
+                  {showZoneAddressPicker ? (
+                    <ChevronUp className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 shrink-0" />
+                  )}
+                </button>
+
+                <div className={showZoneAddressPicker ? 'mt-3' : 'hidden'}>
+                  <BDAddressPicker
+                    initialAddress={addressData}
+                    onChange={(data) => {
+                      setAddressData(data);
+                    }}
+                    lang="bn"
+                    required={false}
+                    title="বিস্তারিত জোন ও প্রশাসনিক ঠিকানা (ঐচ্ছিক)"
+                    subtitle="ডেলিভারি চার্জ ও নিকটস্থ জোন হাব সমন্বয়ের জন্য ঐচ্ছিকভাবে ব্যবহার করতে পারেন"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Delivery Zone Decision & Location Foundation */}
+            <div className="space-y-3">
               <div className="p-4 bg-neutral-50 dark:bg-neutral-800/50 rounded-2xl border border-neutral-200 dark:border-neutral-700 space-y-3.5 text-xs">
                 
                 {/* Header: Zone Architecture Notice */}
@@ -1137,24 +1512,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </label>
                 )}
 
-                {/* 6. Tomok Wallet */}
-                <label
-                  onClick={() => setPaymentMethod('wallet')}
-                  className={`p-3 rounded-2xl border-2 cursor-pointer flex flex-col justify-between space-y-2 transition-all ${
-                    paymentMethod === 'wallet'
-                      ? 'border-amber-600 bg-amber-50/60 dark:bg-amber-950/40 shadow-sm ring-1 ring-amber-500'
-                      : 'border-neutral-200 dark:border-neutral-800 hover:border-neutral-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <Wallet className="w-5 h-5 text-amber-500" />
-                    <span className="font-bold text-[10px] bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 px-1.5 py-0.5 rounded">চার্জ ৳০</span>
-                  </div>
-                  <div>
-                    <span className="font-bold text-xs text-neutral-900 dark:text-white block">টমক ওয়ালেট</span>
-                    <span className="text-[10px] text-neutral-500">ইনস্ট্যান্ট ব্যালেন্স কর্তন</span>
-                  </div>
-                </label>
+                {/* 6. Tomok Wallet (Authenticated accounts only) */}
+                {isCustomerAuthenticated && (
+                  <label
+                    onClick={() => setPaymentMethod('wallet')}
+                    className={`p-3 rounded-2xl border-2 cursor-pointer flex flex-col justify-between space-y-2 transition-all ${
+                      paymentMethod === 'wallet'
+                        ? 'border-amber-600 bg-amber-50/60 dark:bg-amber-950/40 shadow-sm ring-1 ring-amber-500'
+                        : 'border-neutral-200 dark:border-neutral-800 hover:border-neutral-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <Wallet className="w-5 h-5 text-amber-500" />
+                      <span className="font-bold text-[10px] bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 px-1.5 py-0.5 rounded">চার্জ ৳০</span>
+                    </div>
+                    <div>
+                      <span className="font-bold text-xs text-neutral-900 dark:text-white block">টমক ওয়ালেট</span>
+                      <span className="text-[10px] text-neutral-500">ইনস্ট্যান্ট ব্যালেন্স কর্তন</span>
+                    </div>
+                  </label>
+                )}
               </div>
             </div>
 
@@ -1364,6 +1741,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         )}
 
       </div>
+
+      {/* Optional Login / Registration Modal triggered only by explicit user action */}
+      <CustomerAuthModal
+        isOpen={authModalTab !== null}
+        defaultTab={authModalTab || 'login'}
+        onClose={() => setAuthModalTab(null)}
+        onSuccess={() => setAuthModalTab(null)}
+        pendingProductName={directProductOrder?.product?.titleBn}
+        pendingQuantity={directProductOrder?.quantity}
+      />
     </div>
   );
 };

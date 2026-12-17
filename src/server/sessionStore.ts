@@ -138,6 +138,8 @@ export function extractSessionToken(
 
 function isRequestHttps(req: express.Request): boolean {
   if (req.secure) return true;
+  const trustProxyEnabled = Boolean((req as any).app?.get?.('trust proxy'));
+  if (!trustProxyEnabled) return false;
   const xfProto = String(req.headers['x-forwarded-proto'] || '')
     .split(',')[0]
     .trim()
@@ -174,34 +176,69 @@ export function clearSessionCookies(req: express.Request, res: express.Response)
 
 const STRICT_HOST_HEADER_RE = /^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d{1,5})?$/i;
 
-function resolveExpectedRequestHost(req: express.Request): { host: string; invalidReason?: string } {
+function resolveExpectedRequestOrigin(
+  req: express.Request
+): { origin: string; scheme: 'http:' | 'https:'; host: string; invalidReason?: string } {
   const trustProxyEnabled = Boolean((req as any).app?.get?.('trust proxy'));
-  const rawForwardedHost = trustProxyEnabled ? String(req.headers['x-forwarded-host'] || '').trim() : '';
 
+  let scheme: 'http:' | 'https:' = req.secure ? 'https:' : 'http:';
+  if (trustProxyEnabled) {
+    const rawForwardedProto = String(req.headers['x-forwarded-proto'] || '').trim();
+    if (rawForwardedProto) {
+      const protoCandidates = rawForwardedProto
+        .split(',')
+        .map((part) => part.trim().toLowerCase())
+        .filter(Boolean);
+      const uniqueProtos = Array.from(new Set(protoCandidates));
+      if (uniqueProtos.length !== 1 || (uniqueProtos[0] !== 'http' && uniqueProtos[0] !== 'https')) {
+        return {
+          origin: '',
+          scheme: 'https:',
+          host: '',
+          invalidReason: 'Invalid or ambiguous X-Forwarded-Proto header rejected.'
+        };
+      }
+      scheme = uniqueProtos[0] === 'https' ? 'https:' : 'http:';
+    }
+  }
+
+  let host = '';
+  const rawForwardedHost = trustProxyEnabled ? String(req.headers['x-forwarded-host'] || '').trim() : '';
   if (rawForwardedHost) {
     const candidates = rawForwardedHost
       .split(',')
       .map((part) => part.trim().toLowerCase())
       .filter(Boolean);
     if (candidates.length === 0) {
-      return { host: '', invalidReason: 'Empty X-Forwarded-Host header.' };
+      return { origin: '', scheme, host: '', invalidReason: 'Empty X-Forwarded-Host header.' };
     }
     const uniqueCandidates = Array.from(new Set(candidates));
     if (uniqueCandidates.length > 1) {
-      return { host: '', invalidReason: 'Ambiguous multi-value X-Forwarded-Host header rejected.' };
+      return { origin: '', scheme, host: '', invalidReason: 'Ambiguous multi-value X-Forwarded-Host header rejected.' };
     }
     const forwardedHost = uniqueCandidates[0];
     if (!STRICT_HOST_HEADER_RE.test(forwardedHost)) {
-      return { host: '', invalidReason: 'Malformed X-Forwarded-Host header rejected.' };
+      return { origin: '', scheme, host: '', invalidReason: 'Malformed X-Forwarded-Host header rejected.' };
     }
-    return { host: forwardedHost };
+    host = forwardedHost;
+  } else {
+    const rawHost = String(req.headers.host || '').trim().toLowerCase();
+    if (!rawHost || !STRICT_HOST_HEADER_RE.test(rawHost)) {
+      return { origin: '', scheme, host: '', invalidReason: 'Missing or malformed Host header.' };
+    }
+    host = rawHost;
   }
 
-  const rawHost = String(req.headers.host || '').trim().toLowerCase();
-  if (!rawHost || !STRICT_HOST_HEADER_RE.test(rawHost)) {
-    return { host: '', invalidReason: 'Missing or malformed Host header.' };
+  try {
+    const parsedExpected = new URL(`${scheme}//${host}`);
+    return {
+      origin: parsedExpected.origin.toLowerCase(),
+      scheme,
+      host: parsedExpected.host.toLowerCase()
+    };
+  } catch {
+    return { origin: '', scheme, host: '', invalidReason: 'Unable to determine trusted application origin.' };
   }
-  return { host: rawHost };
 }
 
 export function verifyCsrfForCookieMutation(
@@ -249,23 +286,22 @@ export function verifyCsrfForCookieMutation(
     };
   }
 
-  if (isRequestHttps(req) && originUrl.protocol !== 'https:') {
+  const expectedOriginInfo = resolveExpectedRequestOrigin(req);
+  if (!expectedOriginInfo.origin) {
     return {
       valid: false,
-      message: '403 Forbidden: Insecure HTTP Origin rejected for HTTPS request.'
+      message: `403 Forbidden: ${expectedOriginInfo.invalidReason || 'Unable to determine trusted application origin.'}`
     };
   }
 
-  const expectedHostInfo = resolveExpectedRequestHost(req);
-  if (!expectedHostInfo.host) {
+  if (originUrl.protocol !== expectedOriginInfo.scheme) {
     return {
       valid: false,
-      message: `403 Forbidden: ${expectedHostInfo.invalidReason || 'Invalid request Host header.'}`
+      message: '403 Forbidden: Request Origin scheme does not match trusted application scheme.'
     };
   }
 
-  const originHost = originUrl.host.toLowerCase();
-  if (originHost !== expectedHostInfo.host) {
+  if (originUrl.origin.toLowerCase() !== expectedOriginInfo.origin) {
     return {
       valid: false,
       message: '403 Forbidden: Cross-origin state-changing request rejected.'

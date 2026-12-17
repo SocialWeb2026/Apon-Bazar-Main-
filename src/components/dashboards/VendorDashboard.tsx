@@ -570,8 +570,12 @@ export const VendorDashboard: React.FC = () => {
                       </td>
                       <td className="p-3">
                         <span className="font-bold text-neutral-900 dark:text-white block">{order.customerName}</span>
-                        <span className="text-[11px] text-neutral-500">
+                        {order.customerPhone && (
+                          <span className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300 block">{order.customerPhone}</span>
+                        )}
+                        <span className="text-[11px] text-neutral-500 block">
                           {order.zoneSnapshot?.customerZone?.zone_name_bn || order.shippingAddress?.upazila}
+                          {order.shippingAddress?.fullServiceAddress ? ` · ${order.shippingAddress.fullServiceAddress}` : ''}
                         </span>
                       </td>
                       <td className="p-3 font-semibold text-neutral-800 dark:text-neutral-200">
